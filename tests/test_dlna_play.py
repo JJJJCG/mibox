@@ -1,9 +1,16 @@
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from core.buffer import BufferManager
+from core.player import Player
+from core.speaker import SpeakerController
+from core.streams import StreamManager
 from dlna.renderer import DLNARenderer
+from dlna.server import DLNAServer
 
 
 class PlayTests(unittest.IsolatedAsyncioTestCase):
@@ -69,3 +76,49 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         await self.renderer._play_task
         self.assertEqual(self.renderer.transport_state, "STOPPED")
         self.assertEqual(self.renderer.transport_status, "ERROR_OCCURRED")
+
+
+class EndOfTrackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_timer_stops_speaker_and_allows_explicit_replay(self):
+        with tempfile.TemporaryDirectory() as cache:
+            config = SimpleNamespace(default_volume=50, delay_sec=30, cache_dir=cache)
+            streams = StreamManager()
+            speaker = SimpleNamespace(name="OH2")
+            ha = SimpleNamespace(configured=True, stop=AsyncMock(return_value=True))
+            ctl = SpeakerController(speaker, None, streams=streams, ha=ha)
+            ctl.play_url = AsyncMock(return_value=True)
+            player = Player(speaker, ctl, config, None)
+            self.addAsyncCleanup(player.close)
+            player.set_mode("REPEAT_ONE")
+            renderer = DLNARenderer("speaker", "speaker", player)
+            server = DLNAServer.__new__(DLNAServer)
+            server.config = config
+            server.buffers = BufferManager()
+            tokens = iter(["first", "second"])
+
+            async def deliver(r):
+                token = next(tokens)
+                r.uri_token = token
+                server.buffers.create(token, r.uri)
+                path = Path(cache, f"buf_{token}_audio_0.aac")
+                path.touch()
+                return await server._deliver(r, f"http://test/cache/{path.name}", 1)
+
+            renderer.on_play = deliver
+            await renderer.set_uri("http://test/movie.mp4")
+            await renderer.play()
+            await renderer._play_task
+            url = player.cur_item.url
+            await asyncio.wait_for(asyncio.shield(player._timer), timeout=4)
+            ha.stop.assert_awaited_once()
+            ctl.play_url.assert_awaited_once_with(url)
+            self.assertTrue(streams.is_blocked(url))
+            self.assertEqual(player.state, "idle")
+            self.assertEqual(renderer.transport_state, "STOPPED")
+            self.assertFalse(list(Path(cache).iterdir()))
+
+            await renderer.play()
+            await renderer._play_task
+            self.assertTrue(renderer.is_playing())
+            self.assertEqual(ctl.play_url.await_count, 2)
+            self.assertFalse(streams.is_blocked(player.cur_item.url))

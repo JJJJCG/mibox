@@ -10,6 +10,7 @@ import asyncio
 import logging
 import random
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -39,6 +40,7 @@ class QueueItem:
     duration: int = 0
     source: str = "local"   # local | dlna
     song: object = None     # 关联的 Song（本地歌曲）
+    on_finished: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self):
         d = {"name": self.name, "duration": self.duration, "source": self.source}
@@ -147,7 +149,9 @@ class Player:
         self._seq += 1
         seq = self._seq
         if wait is None:
-            wait = (self.cur_item.duration if self.cur_item else 0) + self.config.delay_sec
+            wait = self.cur_item.duration if self.cur_item else 0
+            if not self.cur_item or self.cur_item.source != "dlna":
+                wait += self.config.delay_sec
 
         async def _runner():
             try:
@@ -210,9 +214,8 @@ class Player:
         self._seq += 1
 
         if self.cur_item and self.cur_item.source == "dlna" and auto:
-            # DLNA 推送是单曲，播完自然结束
-            self.state = "idle"
-            self.cur_item = None
+            # 部分音箱会重拉刚播完的 URL，必须在清掉当前项前停止并断流。
+            await self._finish()
             return
 
         if self.mode == PLAY_MODE_REPEAT_ONE and auto:
@@ -246,6 +249,8 @@ class Player:
 
         另外音箱自己的播放器循环模式还开着，掐流也能顺带阻止它重拉最后一首。
         """
+        item = self.cur_item
+        seq = self._seq
         url = self._current_url()
         log.info(f"[{self.speaker.name}] 队列播放完毕（{self.mode}），停止并断流")
         try:
@@ -253,11 +258,15 @@ class Player:
         except Exception as e:
             log.error(f"[{self.speaker.name}] 停止音箱失败: {e}")
 
+        if item is not self.cur_item or seq != self._seq:
+            return
         self.state = "idle"
         self.cur_item = None
         self.started_at = 0.0
         self._paused_pos = 0.0
         self._user_paused = False
+        if item and item.on_finished:
+            item.on_finished()
         # index 留在最后一首，不再像以前那样重置成 0（重置会让界面显示 1/N
         # 却什么都没有，而且下次"下一首"会从第二首开始）
 

@@ -31,3 +31,9 @@ class AudioCopyTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(tail)
             self.assertLess(len(tail), len(reference))
             self.assertTrue(reference.endswith(tail))
+            # 以实际 AAC 帧计算截止时间，编码器的首尾填充也计入时长。
+            frames = int(subprocess.check_output([
+                "ffprobe", "-v", "error", "-count_packets", "-select_streams", "a:0",
+                "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(full),
+            ]))
+            self.assertEqual(await media.dlna_duration(str(full)), (frames * 1024 + 44099) // 44100)

@@ -390,20 +390,30 @@ class DLNAServer:
                 return False
         elif r.player.speaker.needs_conversion():
             path = await self.media.convert_buffer(path) or path
+        duration = await self.media.dlna_duration(path)
         if token != r.uri_token:
             self._delete_token_files(token)
             return False
         url = f"{self.config.base_url()}/cache/{os.path.basename(path)}"
-        duration = self.media.get_duration(path)
         return await self._deliver(r, url, duration)
 
     async def _deliver(self, r: DLNARenderer, url: str, duration: int) -> bool:
         r.duration = duration or 0
+        token = r.uri_token
+
+        def finished():
+            if r.uri_token == token:
+                r.transport_state = TRANSPORT_STATE_STOPPED
+                r.offset = 0
+                r.track_started = 0.0
+                self._release_buffer(r)
+
         item = QueueItem(
             name=r.name or "DLNA",
             url=url,
             duration=duration or 0,
             source="dlna",
+            on_finished=finished,
         )
         await r.player.play_items([item])
         # 记下"这次投递对应哪个 URI 会话"，供 _on_play 判断能否续播
@@ -455,13 +465,13 @@ class DLNAServer:
             out = await self.media.copy_buffer_audio(src, offset)
         else:
             out = await self._ffmpeg_seek(src, offset)
+        duration = await self.media.dlna_duration(out) if out else 0
         if token != r.uri_token:
             self._delete_token_files(token)
             return False
         if not out:
             return False
         url = f"{self.config.base_url()}/cache/{os.path.basename(out)}"
-        duration = self.media.get_duration(out)
         return await self._deliver(r, url, duration)
 
     async def _ffmpeg_seek(self, src: str, offset: int) -> str | None:

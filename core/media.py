@@ -211,6 +211,21 @@ class MediaService:
                     pass
 
     # ---------------- 缓冲代理（DLNA 用） ----------------
+    async def dlna_duration(self, path: str) -> int:
+        if path.endswith(".aac"):
+            # ADTS 没有总时长字段。按包走到末尾取时间戳，避免 VBR 音轨
+            # 按文件大小和估计码率计算时长，导致播完后很久才停或提前截断。
+            progress = await self._run_buffer_tool([
+                "ffmpeg", "-v", "error", "-nostats", "-progress", "pipe:1",
+                "-protocol_whitelist", "file", "-i", path, "-map", "0:a:0",
+                "-c:a", "copy", "-f", "null", "-",
+            ])
+            for line in reversed((progress or b"").splitlines()):
+                key, _, value = line.partition(b"=")
+                if key == b"out_time_us" and value.isdigit() and int(value) > 0:
+                    return (int(value) + 999999) // 1000000
+        return self.get_duration(path)
+
     def save_buffer(self, token: str, data: bytes) -> str:
         """把已下载完的音频写入缓存并返回本地路径"""
         path = os.path.join(self.config.cache_dir, f"buf_{token}.mp3")
