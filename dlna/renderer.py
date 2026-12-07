@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import time
 
@@ -16,6 +18,7 @@ from core.const import (
     TRANSPORT_STATE_PLAYING,
     TRANSPORT_STATE_STOPPED,
     TRANSPORT_STATE_TRANSITIONING,
+    TRANSPORT_STATUS_ERROR,
     TRANSPORT_STATUS_OK,
 )
 from core.player import Player
@@ -69,6 +72,9 @@ class DLNARenderer:
         self.volume = player.volume
         self.mute = False
         self.uri_token = ""     # 当前 URI 对应的缓冲 token
+        self.command_lock = asyncio.Lock()
+        self._play_task: asyncio.Task | None = None
+        self.download_task: asyncio.Task | None = None
         self.delivered_token = ""  # 最近一次真的投出去的那次投递属于哪个 token
 
         # 由 DLNAServer 注入
@@ -89,11 +95,21 @@ class DLNARenderer:
         return self.transport_state == TRANSPORT_STATE_PLAYING
 
     # ---------------- 动作 ----------------
+    async def cancel_pending_play(self):
+        task = self._play_task
+        if task and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self._play_task = None
+
     async def set_uri(self, uri: str, metadata: str = ""):
+        await self.cancel_pending_play()
         self.uri = uri
         self.uri_metadata = metadata
         self.offset = 0
         self.duration = 0
+        self.transport_status = TRANSPORT_STATUS_OK
         self.transport_state = TRANSPORT_STATE_STOPPED
         if self.on_set_uri:
             await self.on_set_uri(self, uri, metadata)
@@ -102,16 +118,31 @@ class DLNARenderer:
         if not self.uri:
             log.warning(f"[{self.name}] 无 URI，忽略 Play")
             return False
+        if self.is_playing() or (self._play_task and not self._play_task.done()):
+            return True
         self.transport_state = TRANSPORT_STATE_TRANSITIONING
-        ok = await self.on_play(self) if self.on_play else False
+        self.transport_status = TRANSPORT_STATUS_OK
+        self._play_task = asyncio.create_task(self._finish_play())
+        return True
+
+    async def _finish_play(self):
+        try:
+            ok = await self.on_play(self) if self.on_play else False
+        except Exception:
+            log.exception(f"[{self.name}] DLNA 播放失败")
+            ok = False
         if ok:
             self.transport_state = TRANSPORT_STATE_PLAYING
             self.track_started = time.time()
         else:
             self.transport_state = TRANSPORT_STATE_STOPPED
-        return ok
+            self.transport_status = TRANSPORT_STATUS_ERROR
 
     async def pause(self):
+        if self.transport_state == TRANSPORT_STATE_TRANSITIONING:
+            await self.cancel_pending_play()
+            self.transport_state = TRANSPORT_STATE_PAUSED
+            return
         if self.transport_state != TRANSPORT_STATE_PLAYING:
             return
         # 先把进度固化到 offset，否则暂停后 GetPositionInfo 会归零
@@ -121,6 +152,7 @@ class DLNARenderer:
         self.transport_state = TRANSPORT_STATE_PAUSED
 
     async def stop(self):
+        await self.cancel_pending_play()
         if self.on_stop:
             await self.on_stop(self)
         self.transport_state = TRANSPORT_STATE_STOPPED
@@ -132,6 +164,9 @@ class DLNARenderer:
             return False
         offset = parse_time(target)
         if self.on_seek:
+            if self.transport_state == TRANSPORT_STATE_TRANSITIONING:
+                await self.cancel_pending_play()
+                self.transport_state = TRANSPORT_STATE_STOPPED
             ok = await self.on_seek(self, offset)
             if ok:
                 self.offset = offset

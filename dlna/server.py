@@ -154,6 +154,9 @@ class DLNAServer:
         await self.ssdp.stop()
         if self._runner:
             await self._runner.cleanup()
+        for r in self.renderers.values():
+            await r.cancel_pending_play()
+            self._release_buffer(r)
         log.info("DLNA 服务已停止")
 
     # ---------------- HTTP handler ----------------
@@ -197,7 +200,11 @@ class DLNAServer:
 
         try:
             if service == "AVTransport":
-                result = await self._avt_action(r, action, params)
+                if action.startswith("Get"):
+                    result = await self._avt_action(r, action, params)
+                else:
+                    async with r.command_lock:
+                        result = await self._avt_action(r, action, params)
             elif service == "RenderingControl":
                 result = await self._rc_action(r, action, params)
             else:
@@ -347,7 +354,7 @@ class DLNAServer:
         token = uuid.uuid4().hex
         r.uri_token = token
         buf = self.buffers.create(token, uri)
-        asyncio.create_task(buf.start_download())
+        r.download_task = asyncio.create_task(buf.start_download())
 
     async def _on_play(self, r: DLNARenderer) -> bool:
         # 暂停之后按播放：由 HA 接管时暂停不断流，音箱手里还有数据，
@@ -415,6 +422,9 @@ class DLNAServer:
         token = getattr(r, "uri_token", "")
         if not token:
             return
+        if r.download_task:
+            r.download_task.cancel()
+            r.download_task = None
         self.buffers.release(token)
         r.uri_token = ""
         self._delete_token_files(token)
@@ -496,7 +506,11 @@ class DLNAServer:
                         if r.transport_state != TRANSPORT_STATE_PLAYING:
                             continue
                         ctl = r.player.controller
+                        token, started = r.uri_token, r.track_started
                         st = await ctl.get_status()
+                        if (r.command_lock.locked() or not r.is_playing()
+                                or (token, started) != (r.uri_token, r.track_started)):
+                            continue
                         # HA 看不到这条流的播放状态时，它的 idle 说明不了什么
                         if st.get("status") != MI_STATUS_PLAYING and ctl.status_trusted:
                             log.info(f"[{r.name}] 音箱已停止，同步 DLNA 状态并释放缓冲")

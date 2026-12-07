@@ -221,7 +221,16 @@ class MediaService:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
             )
-            _, err = await proc.communicate()
+            try:
+                _, err = await proc.communicate()
+            except asyncio.CancelledError:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                await proc.communicate()
+                raise
             if proc.returncode != 0:
                 log.error(f"缓冲转码失败: {err.decode(errors='ignore')[:200]}")
                 return None
