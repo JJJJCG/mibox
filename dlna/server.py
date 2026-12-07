@@ -7,17 +7,19 @@ import contextlib
 import logging
 import mimetypes
 import os
+import struct
 import time
 import uuid
 import xml.etree.ElementTree as ET
 from typing import Optional
 from urllib.parse import unquote, urlsplit
 
-from aiohttp import web
+from aiohttp import ClientError, web
 
 from core.buffer import BufferManager
 from core.config import Config
 from core.media import MediaService
+from core.mp4_aac import RemoteAAC
 from core.player import Player, QueueItem
 from core.const import (
     AVTRANSPORT_URN,
@@ -358,7 +360,34 @@ class DLNAServer:
         token = uuid.uuid4().hex
         r.uri_token = token
         buf = self.buffers.create(token, uri)
-        r.download_task = asyncio.create_task(buf.start_download())
+
+        async def prepare_mp4(session, response, content_type):
+            if not _requires_audio_extraction(uri, meta, content_type):
+                return False
+            try:
+                async with asyncio.timeout(15):
+                    audio = await RemoteAAC.open(str(response.url), session)
+            except (ValueError, KeyError, struct.error, ClientError, EOFError, TimeoutError) as e:
+                log.info("[%s] MP4 无法渐进读取，使用完整缓冲: %s", r.name, e)
+                return False
+            if token != r.uri_token:
+                return False
+            r.remote_aac = audio
+            log.info("[%s] AAC 索引就绪，可渐进播放 (%ss)", r.name, audio.index.duration)
+            return True
+
+        probe = prepare_mp4 if _requires_audio_extraction(uri, meta, "") else None
+        r.download_task = asyncio.create_task(buf.start_download(prepare_mp4=probe))
+
+    def audio_for_session(self, token):
+        return next((r.remote_aac for r in self.renderers.values() if r.uri_token == token), None)
+
+    async def _play_remote_aac(self, r, offset):
+        index = r.remote_aac.index
+        if offset < 0 or index.start(offset) >= index.boundaries[-1]:
+            return False
+        url = f"{self.config.base_url()}/cache/{r.uri_token}/{offset}.aac"
+        return await self._deliver(r, url, index.duration - offset)
 
     async def _on_play(self, r: DLNARenderer) -> bool:
         # 暂停之后按播放：由 HA 接管时暂停不断流，音箱手里还有数据，
@@ -371,6 +400,8 @@ class DLNAServer:
                 log.info(f"[{r.name}] 从暂停处继续播放")
                 return True
 
+        if r.remote_aac:
+            return await self._play_remote_aac(r, 0)
         token = getattr(r, "uri_token", "")
         buf = self.buffers.get(token) if token else None
         if buf is None:
@@ -382,6 +413,8 @@ class DLNAServer:
                 return False
 
         await buf.wait_for_completion()
+        if r.remote_aac and token == r.uri_token:
+            return await self._play_remote_aac(r, 0)
         if token != r.uri_token or not buf.ok():
             log.error(f"[{r.name}] 缓冲失败，放弃播放")
             return False
@@ -402,7 +435,7 @@ class DLNAServer:
         return await self._deliver(r, url, duration)
 
     async def _deliver(self, r: DLNARenderer, url: str, duration: int) -> bool:
-        r.duration = duration or 0
+        r.duration = r.remote_aac.index.duration if r.remote_aac else duration or 0
         token = r.uri_token
 
         def finished():
@@ -437,6 +470,9 @@ class DLNAServer:
         token = getattr(r, "uri_token", "")
         if not token:
             return
+        if r.remote_aac:
+            r.remote_aac.closed = True
+            r.remote_aac = None
         if r.download_task:
             r.download_task.cancel()
             r.download_task = None
@@ -457,11 +493,15 @@ class DLNAServer:
 
     async def _on_seek(self, r: DLNARenderer, offset: int) -> bool:
         """从偏移处重新投递；视频仍使用原音轨。"""
+        if r.remote_aac:
+            return await self._play_remote_aac(r, offset)
         token = getattr(r, "uri_token", "")
         buf = self.buffers.get(token) if token else None
         if buf is None:
             return False
         await buf.wait_for_completion()
+        if r.remote_aac and token == r.uri_token:
+            return await self._play_remote_aac(r, offset)
         if token != r.uri_token or not buf.ok():
             return False
         src = self.media.save_buffer(token, bytes(buf.data))

@@ -19,7 +19,9 @@ import asyncio
 import logging
 import mimetypes
 import os
+import re
 import time
+from contextlib import aclosing
 
 log = logging.getLogger("mibox")
 
@@ -120,36 +122,59 @@ class StreamManager:
     async def iter_file(self, full: str, path: str, start: int = 0,
                         end: int | None = None):
         """边读边发，每一块之前检查是否已被掐断或被顶掉"""
+        async def read():
+            try:
+                with open(full, "rb") as f:
+                    f.seek(start)
+                    remaining = None if end is None else end - start + 1
+                    while remaining is None or remaining > 0:
+                        data = f.read(CHUNK_SIZE if remaining is None else min(CHUNK_SIZE, remaining))
+                        if not data:
+                            break
+                        if remaining is not None:
+                            remaining -= len(data)
+                        yield data
+                        await asyncio.sleep(0)
+            except OSError as e:
+                log.debug(f"读取音频中断 {full}: {e}")
+
+        async with aclosing(self.iter_chunks(path, read())) as chunks:
+            async for data in chunks:
+                yield data
+
+    async def iter_chunks(self, path, chunks):
         key = self.path_of(path)
         self._seq += 1
         token = self._seq
         self._streams.setdefault(key, set()).add(token)
         try:
-            with open(full, "rb") as f:
-                if start:
-                    f.seek(start)
-                remaining = None if end is None else (end - start + 1)
-                while True:
+            async with aclosing(chunks):
+                async for data in chunks:
                     if self.is_blocked(path) or token not in self._streams.get(key, ()):
                         log.info(f"流已中断，关闭连接: {path}")
                         return
-                    size = CHUNK_SIZE if remaining is None else min(CHUNK_SIZE, remaining)
-                    data = f.read(size)
-                    if not data:
-                        return
-                    if remaining is not None:
-                        remaining -= len(data)
                     yield data
-                    # 让出事件循环，保证 kill / drop 能被及时检查到
-                    await asyncio.sleep(0)
-        except OSError as e:
-            log.debug(f"读取音频中断 {full}: {e}")
         finally:
             conns = self._streams.get(key)
             if conns is not None:
                 conns.discard(token)
                 if not conns:
                     self._streams.pop(key, None)
+
+
+def audio_byte_range(header, size):
+    """单范围读取，支持开端、闭区间和后缀；无交集时返回 416。"""
+    if header is None and size > 0:
+        return 0, size - 1
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", header or "")
+    if not match or not any(match.groups()):
+        raise ValueError("invalid Range")
+    left, right = match.groups()
+    start = int(left) if left else max(0, size - int(right))
+    end = min(size - 1, int(right)) if left and right else size - 1
+    if start > end:
+        raise ValueError("unsatisfiable Range")
+    return start, end
 
 
 def guess_content_type(path: str) -> str:

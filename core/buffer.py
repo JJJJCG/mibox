@@ -29,25 +29,44 @@ class MediaBuffer:
         self._event = asyncio.Event()
         self._error: Exception | None = None
 
-    async def start_download(self, timeout: int = 300):
+    async def start_download(self, timeout: int = 300, prepare_mp4=None):
         try:
             client_timeout = aiohttp.ClientTimeout(total=timeout, connect=10, sock_read=30)
             async with aiohttp.ClientSession(timeout=client_timeout) as session:
+                if prepare_mp4:
+                    headers = {"Range": "bytes=0-7", "Accept-Encoding": "identity"}
+                    async with session.get(self.url, headers=headers) as probe:
+                        if probe.status == 200:
+                            # 源不支持 Range。保留这次响应，继续完整缓冲。
+                            await self._read_response(probe)
+                            return
+                        if probe.status == 206:
+                            try:
+                                prefix = await probe.content.readexactly(8)
+                            except asyncio.IncompleteReadError as e:
+                                prefix = e.partial
+                            content_type = probe.headers.get("Content-Type", "")
+                            if prefix[4:] == b"ftyp" and await prepare_mp4(session, probe, content_type):
+                                self.complete = True
+                                return
                 async with session.get(self.url) as resp:
-                    if resp.status >= 400:
-                        raise RuntimeError(f"远端返回 {resp.status}")
-                    self.content_type = resp.headers.get("Content-Type", "")
-                    async for chunk in resp.content.iter_chunked(64 * 1024):
-                        if len(self.data) + len(chunk) > BUFFER_MAX_SIZE:
-                            raise ValueError("媒体大小超过缓冲上限")
-                        self.data.extend(chunk)
-            self.complete = True
-            log.info(f"缓冲完成: {self.url[:80]}... ({len(self.data)} bytes, {self.content_type})")
+                    await self._read_response(resp)
         except Exception as e:
             self._error = e
             log.error(f"缓冲失败 {self.url[:80]}: {e}")
         finally:
             self._event.set()
+
+    async def _read_response(self, resp):
+        if resp.status >= 400:
+            raise RuntimeError(f"远端返回 {resp.status}")
+        self.content_type = resp.headers.get("Content-Type", "")
+        async for chunk in resp.content.iter_chunked(64 * 1024):
+            if len(self.data) + len(chunk) > BUFFER_MAX_SIZE:
+                raise ValueError("媒体大小超过缓冲上限")
+            self.data.extend(chunk)
+        self.complete = True
+        log.info(f"缓冲完成: {self.url[:80]}... ({len(self.data)} bytes, {self.content_type})")
 
     async def wait_for_completion(self, timeout: int = 300):
         if self.complete:

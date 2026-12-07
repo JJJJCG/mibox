@@ -75,6 +75,7 @@ class DLNARenderer:
         self.volume = player.volume
         self.mute = False
         self.uri_token = ""     # 当前 URI 对应的缓冲 token
+        self.remote_aac = None
         self.command_lock = asyncio.Lock()
         self._play_task: asyncio.Task | None = None
         self.download_task: asyncio.Task | None = None
