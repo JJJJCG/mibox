@@ -24,7 +24,7 @@ from ha.media import HA_STATE_PAUSED, HA_STATE_PLAYING, HASpeaker
 
 from .auth import AuthManager
 from .config import Speaker
-from .const import DEFAULT_AUDIO_ID, MI_STATUS_STOPPED
+from .const import DEFAULT_AUDIO_ID
 
 log = logging.getLogger("mibox")
 
@@ -298,17 +298,17 @@ class SpeakerController:
             await self.auth.ensure_login()
             mina = self.auth.get_mina()
             if mina is None:
-                return {"status": MI_STATUS_STOPPED, "volume": self._last_volume}
+                return {"status": None, "volume": self._last_volume}
             info = await mina.player_get_status(self.device_id)
             if info.get("code") != 0:
                 raise Exception(f"Mina API Error: {info}")
             data = json.loads(info.get("data", {}).get("info", "{}"))
             return {
-                "status": data.get("status", MI_STATUS_STOPPED),
+                "status": data.get("status"),
                 "volume": int(data.get("volume", 0)),
                 "duration": int(data.get("duration", 0)) or 0,
                 "position": int(data.get("position", 0)) or 0,
             }
         except Exception as e:
             log.debug(f"get_status 失败: {e}")
-            return {"status": MI_STATUS_STOPPED, "volume": self._last_volume}
+            return {"status": None, "volume": self._last_volume}

@@ -24,10 +24,10 @@ from core.player import Player, QueueItem
 from core.const import (
     AVTRANSPORT_URN,
     CONNECTION_MANAGER_URN,
-    MI_STATUS_PLAYING,
+    MI_STATUS_PAUSED,
+    MI_STATUS_STOPPED,
     RENDERING_CONTROL_URN,
     SUPPORTED_PROTOCOLS,
-    TRANSPORT_STATE_PLAYING,
     TRANSPORT_STATE_STOPPED,
     UPNP_ERROR_ACTION_FAILED,
     UPNP_ERROR_INVALID_ACTION,
@@ -122,10 +122,19 @@ class DLNAServer:
         r = DLNARenderer(udn, sp.get_dlna_name(), player)
         r.on_set_uri = self._on_set_uri
         r.on_play = self._on_play
-        r.on_pause = self._on_pause
         r.on_stop = self._on_stop
         r.on_seek = self._on_seek
         r.on_volume = self._on_volume
+
+        async def end_dlna():
+            async with r.command_lock:
+                if not (r.uri or r.next_uri or any(i.source == "dlna" for i in player.queue)):
+                    return False
+                owns_playback = player.cur_item is None or player.cur_item.source == "dlna"
+                await r.stop()
+                return owns_playback
+
+        player.end_dlna = end_dlna
         self.renderers[udn] = r
         self.ssdp.register(udn, r.name)
         log.info(f"DLNA 渲染器就绪: {r.name} (uuid:{udn})")
@@ -157,6 +166,7 @@ class DLNAServer:
         if self._runner:
             await self._runner.cleanup()
         for r in self.renderers.values():
+            r.player.end_dlna = None
             await r.cancel_pending_play()
             self._release_buffer(r)
         log.info("DLNA 服务已停止")
@@ -390,16 +400,6 @@ class DLNAServer:
         return await self._deliver(r, url, index.duration - offset)
 
     async def _on_play(self, r: DLNARenderer) -> bool:
-        # 暂停之后按播放：由 HA 接管时暂停不断流，音箱手里还有数据，
-        # 让它自己续上，别从头再放一遍。换过曲（token 变了）就不会走到这。
-        if (r.player.state == "paused"
-                and r.delivered_token
-                and r.delivered_token == getattr(r, "uri_token", "")):
-            await r.player.resume()
-            if r.player.state == "playing":
-                log.info(f"[{r.name}] 从暂停处继续播放")
-                return True
-
         if r.remote_aac:
             return await self._play_remote_aac(r, 0)
         token = getattr(r, "uri_token", "")
@@ -453,16 +453,16 @@ class DLNAServer:
             on_finished=finished,
         )
         await r.player.play_items([item])
-        # 记下"这次投递对应哪个 URI 会话"，供 _on_play 判断能否续播
-        r.delivered_token = getattr(r, "uri_token", "")
         return r.player.state == "playing"
 
-    async def _on_pause(self, r: DLNARenderer):
-        await r.player.pause()
-
-    async def _on_stop(self, r: DLNARenderer):
-        await r.player.stop()
+    async def _on_stop(self, r: DLNARenderer, device_already_stopped: bool):
+        url = r.player.discard_dlna()
         self._release_buffer(r)
+        if url:
+            if device_already_stopped:
+                r.player.controller.kill(url)
+            else:
+                await r.player.controller.stop(url)
 
     # ---------------- 资源回收 ----------------
     def _release_buffer(self, r: DLNARenderer):
@@ -561,7 +561,7 @@ class DLNAServer:
                 await asyncio.sleep(self._status_interval())
                 for r in self.renderers.values():
                     try:
-                        if r.transport_state != TRANSPORT_STATE_PLAYING:
+                        if not r.is_playing() or time.time() - r.track_started < 10:
                             continue
                         ctl = r.player.controller
                         token, started = r.uri_token, r.track_started
@@ -570,10 +570,12 @@ class DLNAServer:
                                 or (token, started) != (r.uri_token, r.track_started)):
                             continue
                         # HA 看不到这条流的播放状态时，它的 idle 说明不了什么
-                        if st.get("status") != MI_STATUS_PLAYING and ctl.status_trusted:
-                            log.info(f"[{r.name}] 音箱已停止，同步 DLNA 状态并释放缓冲")
-                            r.transport_state = TRANSPORT_STATE_STOPPED
-                            self._release_buffer(r)
+                        if (st.get("status") in (MI_STATUS_PAUSED, MI_STATUS_STOPPED)
+                                and st.get("state") in (None, "paused", "idle", "off", "standby")
+                                and ctl.status_trusted):
+                            async with r.command_lock:
+                                log.info(f"[{r.name}] 音箱已暂停或停止，结束 DLNA 投放")
+                                await r.stop(device_already_stopped=True)
                     except Exception:
                         continue
                 self._purge_subscriptions()

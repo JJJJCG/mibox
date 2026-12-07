@@ -10,7 +10,7 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -91,6 +91,7 @@ class Player:
         # 起播序号：每次真正开始播放都 +1。界面据此判断"要重新开始播"，
         # 否则单曲循环时 URL 不变，播放端（<audio>）不会重播同一首。
         self.play_id = 0
+        self.end_dlna: Callable[[], Awaitable[bool]] | None = None
 
     # ---------------- 内部 ----------------
     def _cancel_timer(self):
@@ -279,7 +280,25 @@ class Player:
         await self._play_current()
 
     # ---------------- 对外：控制 ----------------
+    def discard_dlna(self) -> str:
+        """移除投放曲目，返回需要断流的 URL；其它来源保留原队列顺序。"""
+        url = ""
+        if self.cur_item and self.cur_item.source == "dlna":
+            url = self.cur_item.url
+            self._cancel_timer()
+            self._seq += 1
+            self.cur_item = None
+            self.state = "idle"
+            self.started_at = self._paused_pos = 0.0
+            self._user_paused = False
+        self.index -= sum(item.source == "dlna" for item in self.queue[:self.index + 1])
+        self.queue = [item for item in self.queue if item.source != "dlna"]
+        self._order = [item for item in self._order if item.source != "dlna"]
+        return url
+
     async def pause(self):
+        if self.end_dlna and await self.end_dlna():
+            return
         if self.state != "playing":
             return
         self._cancel_timer()
@@ -329,6 +348,8 @@ class Player:
         return self.cur_item.url if self.cur_item else ""
 
     async def stop(self):
+        if self.end_dlna and await self.end_dlna():
+            return
         self._cancel_timer()
         self._seq += 1
         await self.controller.stop(self._current_url())

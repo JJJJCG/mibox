@@ -55,6 +55,10 @@ class CommandDispatcher:
             log.warning("没有可用音箱，忽略语音指令")
             return
 
+        if query.rstrip("。！! ") in ("暂停", "停止", "暂停播放", "停止播放", "暂停投屏", "停止投屏", "结束投屏"):
+            if player.end_dlna and await player.end_dlna():
+                return
+
         # 原句未命中时，用中文数字转换后的句子再试一轮
         # （ASR 常把"二十六度"识别成中文数字，而规则里的 \d 只认阿拉伯数字）
         candidates = [query]

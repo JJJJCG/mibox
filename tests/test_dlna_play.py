@@ -4,7 +4,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 from core.buffer import BufferManager
 from core.player import Player
@@ -12,6 +12,7 @@ from core.speaker import SpeakerController
 from core.streams import StreamManager
 from dlna.renderer import DLNARenderer
 from dlna.server import DLNAServer
+from voice.dispatcher import CommandDispatcher
 
 
 class PlayTests(unittest.IsolatedAsyncioTestCase):
@@ -87,14 +88,17 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         pending = self.renderer._play_task
         await self.renderer.stop()
         self.assertTrue(pending.cancelled())
-        self.assertEqual(self.renderer.transport_state, "STOPPED")
+        self.assertEqual(self.renderer.transport_state, "NO_MEDIA_PRESENT")
+        self.assertFalse(await self.renderer.play())
 
-    async def test_pause_during_preparation_then_resume(self):
+    async def test_pause_during_preparation_requires_new_uri(self):
         await self.start_play()
         pending = self.renderer._play_task
         await self.renderer.pause()
         self.assertTrue(pending.cancelled())
-        self.assertEqual(self.renderer.transport_state, "PAUSED_PLAYBACK")
+        self.assertEqual(self.renderer.transport_state, "NO_MEDIA_PRESENT")
+        self.assertFalse(await self.renderer.play())
+        await self.renderer.set_uri("http://example.test/new.mp4")
         self.finish.set()
         await self.renderer.play()
         await self.renderer._play_task
@@ -109,6 +113,59 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
 
 
 class EndOfTrackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_explicit_end_clears_dlna_across_control_paths(self):
+        with tempfile.TemporaryDirectory() as cache:
+            config = SimpleNamespace(default_volume=50, delay_sec=0, cache_dir=cache,
+                                     hostname="localhost", dlna_port=8200)
+            speaker = SimpleNamespace(name="OH2", ensure_udn=lambda: "id",
+                                      get_dlna_name=lambda: "speaker")
+            ctl = Mock()
+            ctl.play_url = AsyncMock(return_value=True)
+            ctl.stop = AsyncMock()
+            player = Player(speaker, ctl, config, None)
+            self.addAsyncCleanup(player.close)
+            server = DLNAServer(config, {"id": player}, None, BufferManager())
+            server.register("id", player)
+            r = server.renderers["id"]
+            voice = CommandDispatcher(config, {"id": player}, None)
+            for action in ("Pause", "Stop", "web pause", "web stop", "暂停播放", "停止播放"):
+                with self.subTest(action=action):
+                    token = "test"
+                    r.uri, r.next_uri = "http://example.test/song", "http://example.test/next"
+                    r.uri_metadata = r.next_uri_metadata = "metadata"
+                    r.uri_token = token
+                    audio = SimpleNamespace(closed=False, index=SimpleNamespace(duration=120))
+                    r.remote_aac = audio
+                    cache_file = Path(cache, "buf_test.mp3")
+                    cache_file.touch()
+                    server.buffers.create(token, r.uri)
+                    await server._deliver(r, "http://example.test/cache/test/0.aac", 120)
+                    r.transport_state = "PLAYING"
+                    if action in ("Pause", "Stop"):
+                        await server._avt_action(r, action, {})
+                    elif action.startswith("web "):
+                        await getattr(player, action.split()[1])()
+                    else:
+                        await voice.handle("id", action)
+                    self.assertEqual(r.transport_state, "NO_MEDIA_PRESENT")
+                    self.assertEqual(r.media_info()["NrTracks"], "0")
+                    self.assertEqual(r.position_info()["TrackMetaData"], "")
+                    self.assertFalse(any((r.uri, r.uri_metadata, r.next_uri, r.next_uri_metadata,
+                                          r.uri_token, r.duration, r.offset, r.track_started)))
+                    self.assertTrue(audio.closed)
+                    self.assertIsNone(server.audio_for_session(token))
+                    self.assertIsNone(server.buffers.get(token))
+                    self.assertFalse(cache_file.exists())
+                    self.assertIsNone(player._timer)
+                    self.assertIsNone(player.cur_item)
+                    self.assertEqual(player.queue, [])
+                    self.assertEqual(player._order, [])
+                    self.assertFalse(await r.play())
+                    await player.resume()
+                    ctl.stop.assert_awaited_once()
+                    ctl.play_url.assert_awaited_once()
+                    ctl.reset_mock()
+
     async def test_timer_stops_speaker_and_allows_explicit_replay(self):
         with tempfile.TemporaryDirectory() as cache:
             config = SimpleNamespace(default_volume=50, delay_sec=30, cache_dir=cache)

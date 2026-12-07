@@ -14,7 +14,6 @@ import time
 from core.const import (
     PLAY_MODE_NORMAL,
     TRANSPORT_STATE_NO_MEDIA,
-    TRANSPORT_STATE_PAUSED,
     TRANSPORT_STATE_PLAYING,
     TRANSPORT_STATE_STOPPED,
     TRANSPORT_STATE_TRANSITIONING,
@@ -79,13 +78,11 @@ class DLNARenderer:
         self.command_lock = asyncio.Lock()
         self._play_task: asyncio.Task | None = None
         self.download_task: asyncio.Task | None = None
-        self.delivered_token = ""  # 最近一次真的投出去的那次投递属于哪个 token
 
         # 由 DLNAServer 注入
         self.on_set_uri = None    # async (renderer, uri, meta) -> None
         self.on_play = None       # async (renderer) -> bool
-        self.on_pause = None      # async (renderer) -> None
-        self.on_stop = None       # async (renderer) -> None
+        self.on_stop = None       # async (renderer, device_already_stopped) -> None
         self.on_seek = None       # async (renderer, offset) -> bool
         self.on_volume = None     # async (renderer, vol) -> None
 
@@ -143,25 +140,19 @@ class DLNARenderer:
             self.transport_status = TRANSPORT_STATUS_ERROR
 
     async def pause(self):
-        if self.transport_state == TRANSPORT_STATE_TRANSITIONING:
-            await self.cancel_pending_play()
-            self.transport_state = TRANSPORT_STATE_PAUSED
-            return
-        if self.transport_state != TRANSPORT_STATE_PLAYING:
-            return
-        # 先把进度固化到 offset，否则暂停后 GetPositionInfo 会归零
-        self.offset = self.position()
-        if self.on_pause:
-            await self.on_pause(self)
-        self.transport_state = TRANSPORT_STATE_PAUSED
+        await self.stop()
 
-    async def stop(self):
+    async def stop(self, device_already_stopped: bool = False):
         await self.cancel_pending_play()
-        if self.on_stop:
-            await self.on_stop(self)
-        self.transport_state = TRANSPORT_STATE_STOPPED
+        self.uri = self.uri_metadata = ""
+        self.next_uri = self.next_uri_metadata = ""
+        self.duration = 0
         self.offset = 0
         self.track_started = 0.0
+        self.transport_state = TRANSPORT_STATE_NO_MEDIA
+        self.transport_status = TRANSPORT_STATUS_OK
+        if self.on_stop:
+            await self.on_stop(self, device_already_stopped)
 
     async def seek(self, unit: str, target: str) -> bool:
         if not self.uri or unit not in ("REL_TIME", "TRACK_NR"):
@@ -209,9 +200,9 @@ class DLNARenderer:
         }
 
     def position_info(self) -> dict:
-        meta = self.uri_metadata or self._default_metadata()
+        meta = self.uri_metadata or (self._default_metadata() if self.uri else "")
         return {
-            "Track": "1",
+            "Track": "1" if self.uri else "0",
             "TrackDuration": fmt_time(self.duration),
             "TrackMetaData": meta,
             "TrackURI": self.uri,
@@ -223,7 +214,7 @@ class DLNARenderer:
 
     def media_info(self) -> dict:
         return {
-            "NrTracks": "1",
+            "NrTracks": "1" if self.uri else "0",
             "MediaDuration": fmt_time(self.duration),
             "CurrentURI": self.uri,
             "CurrentURIMetaData": self.uri_metadata,
