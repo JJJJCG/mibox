@@ -25,6 +25,9 @@ from core.player import Player
 
 log = logging.getLogger("mibox")
 
+# 允许控制端在首次投递后确认起点，不因往返延迟重开音频流。
+_START_SEEK_GRACE_SEC = 2.0
+
 
 def fmt_time(seconds: int) -> str:
     seconds = max(0, int(seconds))
@@ -160,9 +163,20 @@ class DLNARenderer:
         self.track_started = 0.0
 
     async def seek(self, unit: str, target: str) -> bool:
-        if unit not in ("REL_TIME", "TRACK_NR"):
+        if not self.uri or unit not in ("REL_TIME", "TRACK_NR"):
             return False
-        offset = parse_time(target)
+        if unit == "TRACK_NR":
+            # 本渲染器只有一轨，曲号 1 指向该轨开头。
+            if target.strip() != "1":
+                return False
+            offset = 0
+        else:
+            offset = parse_time(target)
+        if offset == 0 and self.offset == 0:
+            if (not self.is_playing()
+                    or time.time() - self.track_started <= _START_SEEK_GRACE_SEC):
+                log.info("[%s] DLNA 已在起点，确认 Seek，保留当前播放", self.name)
+                return True
         if self.on_seek:
             if self.transport_state == TRANSPORT_STATE_TRANSITIONING:
                 await self.cancel_pending_play()

@@ -1,5 +1,6 @@
 import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -40,6 +41,35 @@ class PlayTests(unittest.IsolatedAsyncioTestCase):
         await self.renderer.play()
         self.assertEqual(self.renderer.transport_state, "PLAYING")
         self.renderer.on_play.assert_awaited_once()
+
+    async def test_startup_seek_to_zero_leaves_first_delivery_running(self):
+        r = self.renderer
+        r.on_seek = AsyncMock(return_value=True)
+        self.assertTrue(await r.seek("REL_TIME", "00:00:00"))
+        self.assertEqual(r.transport_state, "STOPPED")
+        await self.start_play()
+        pending = r._play_task
+        self.assertTrue(await r.seek("REL_TIME", "00:00:00"))
+        self.assertIs(r._play_task, pending)
+        self.finish.set()
+        await pending
+        r.track_started = time.time() - 1.5
+        started = r.track_started
+        self.assertTrue(await r.seek("REL_TIME", "00:00:00"))
+        self.assertEqual(r.track_started, started)
+        self.assertTrue(await r.seek("TRACK_NR", "1"))
+        self.assertFalse(await r.seek("TRACK_NR", "2"))
+        r.on_seek.assert_not_awaited()
+        r.on_play.assert_awaited_once()
+
+        # 显式向前跳转，以及稍后回到开头，仍然需要重新投递。
+        self.assertTrue(await r.seek("REL_TIME", "00:00:15"))
+        r.on_seek.assert_awaited_once_with(r, 15)
+        self.assertTrue(await r.seek("REL_TIME", "00:00:00"))
+        r.on_seek.assert_awaited_with(r, 0)
+        r.track_started = time.time() - 10
+        self.assertTrue(await r.seek("REL_TIME", "00:00:00"))
+        self.assertEqual(r.on_seek.await_count, 3)
 
     async def test_replace_uri_joins_old_work_before_releasing_files(self):
         await self.start_play()

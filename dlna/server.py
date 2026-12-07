@@ -255,6 +255,10 @@ class DLNAServer:
 
     # ---------------- AVTransport ----------------
     async def _avt_action(self, r: DLNARenderer, action: str, p: dict):
+        if not action.startswith("Get"):
+            log.info("[%s] DLNA %s state=%s session=%s unit=%s target=%s",
+                     r.name, action, r.transport_state, r.uri_token[:8] or "-",
+                     p.get("Unit", "-"), p.get("Target", "-"))
         if action == "SetAVTransportURI":
             await r.set_uri(p.get("CurrentURI", ""), p.get("CurrentURIMetaData", ""))
             return {}
