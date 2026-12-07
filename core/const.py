@@ -99,7 +99,13 @@ SUPPORTED_PROTOCOLS = (
     "http-get:*:audio/L16:*,"
     "http-get:*:audio/vnd.dlna.adts:*,"
     "http-get:*:audio/ape:*,"
-    "http-get:*:audio/*:*"
+    "http-get:*:audio/*:*,"
+    "http-get:*:video/mp4:*,"
+    "http-get:*:video/x-matroska:*,"
+    "http-get:*:video/webm:*,"
+    "http-get:*:video/mpeg:*,"
+    "http-get:*:video/mp2t:*,"
+    "http-get:*:video/quicktime:*"
 )
 
 # ---------------- 小米对话 API ----------------

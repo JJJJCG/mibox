@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import mimetypes
 import os
 import time
 import uuid
 import xml.etree.ElementTree as ET
 from typing import Optional
+from urllib.parse import unquote, urlsplit
 
 from aiohttp import web
 
@@ -46,6 +48,27 @@ SCPDS = {
     "RenderingControl": RENDERING_CONTROL_SCPD,
     "ConnectionManager": CONNECTION_MANAGER_SCPD,
 }
+
+
+def _requires_audio_extraction(uri: str, metadata: str, content_type: str) -> bool:
+    types = [content_type, mimetypes.guess_type(unquote(urlsplit(uri).path))[0] or ""]
+    if metadata:
+        try:
+            item = ET.fromstring(metadata)
+            if any((node.text or "").startswith("object.item.videoItem")
+                   for node in item.iterfind(".//{*}class")):
+                return True
+            for res in item.iterfind(".//{*}res"):
+                fields = res.get("protocolInfo", "").split(":", 3)
+                if len(fields) == 4 and (res.text or "").strip() == uri:
+                    types.append(fields[2])
+        except ET.ParseError:
+            pass
+    types = [kind.lower().strip() for kind in types]
+    # 无类型、无扩展名的链接也可能是视频，统一提取音轨。
+    return any(kind.startswith("video/") for kind in types) or not any(
+        kind.startswith("audio/") for kind in types
+    )
 
 
 def _parse_soap(body: bytes) -> tuple[str, dict]:
@@ -233,7 +256,8 @@ class DLNAServer:
             r.next_uri_metadata = p.get("NextURIMetaData", "")
             return {}
         if action == "Play":
-            await r.play(p.get("Speed", "1"))
+            if not await r.play(p.get("Speed", "1")):
+                raise RuntimeError("play failed")
             return {}
         if action == "Pause":
             await r.pause()
@@ -317,9 +341,9 @@ class DLNAServer:
 
         新的 URI 会让上一个缓冲失效，先释放旧资源。
         """
+        self._release_buffer(r)
         if not uri:
             return
-        self._release_buffer(r)
         token = uuid.uuid4().hex
         r.uri_token = token
         buf = self.buffers.create(token, uri)
@@ -339,18 +363,28 @@ class DLNAServer:
         token = getattr(r, "uri_token", "")
         buf = self.buffers.get(token) if token else None
         if buf is None:
-            # 没有缓冲（例如 URI 就是局域网地址），直接投递
-            return await self._deliver(r, r.uri, 0)
+            # Stop 或缓存过期后再次 Play，重新识别媒体类型。
+            await self._on_set_uri(r, r.uri, r.uri_metadata)
+            token = r.uri_token
+            buf = self.buffers.get(token)
+            if buf is None:
+                return False
 
         await buf.wait_for_completion()
-        if not buf.ok():
+        if token != r.uri_token or not buf.ok():
             log.error(f"[{r.name}] 缓冲失败，放弃播放")
             return False
 
         path = self.media.save_buffer(token, bytes(buf.data))
-        needs = r.player.speaker.needs_conversion()
-        if needs:
-            path = await self.media.convert_buffer(path, buf.content_type)
+        extract = _requires_audio_extraction(r.uri, r.uri_metadata, buf.content_type)
+        if extract or r.player.speaker.needs_conversion():
+            converted = await self.media.convert_buffer(path)
+            if token != r.uri_token:
+                self._delete_token_files(token)
+                return False
+            if extract and not converted:
+                return False
+            path = converted or path
         url = f"{self.config.base_url()}/cache/{os.path.basename(path)}"
         duration = self.media.get_duration(path)
         return await self._deliver(r, url, duration)
@@ -402,17 +436,26 @@ class DLNAServer:
         buf = self.buffers.get(token) if token else None
         if buf is None:
             return False
+        await buf.wait_for_completion()
+        if token != r.uri_token or not buf.ok():
+            return False
         src = self.media.save_buffer(token, bytes(buf.data))
         out = await self._ffmpeg_seek(src, offset)
+        if token != r.uri_token:
+            self._delete_token_files(token)
+            return False
+        if not out:
+            return False
         url = f"{self.config.base_url()}/cache/{os.path.basename(out)}"
         duration = self.media.get_duration(out)
         return await self._deliver(r, url, duration)
 
-    async def _ffmpeg_seek(self, src: str, offset: int) -> str:
+    async def _ffmpeg_seek(self, src: str, offset: int) -> str | None:
         out = src.rsplit(".", 1)[0] + f"_seek{offset}.mp3"
         cmd = [
-            "ffmpeg", "-y", "-loglevel", "error", "-ss", str(offset), "-i", src,
-            "-vn", "-codec:a", "libmp3lame", "-b:a", "192k", out,
+            "ffmpeg", "-y", "-loglevel", "error", "-protocol_whitelist", "file",
+            "-ss", str(offset), "-i", src,
+            "-map", "0:a:0", "-vn", "-ac", "2", "-codec:a", "libmp3lame", "-b:a", "192k", out,
         ]
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE
@@ -420,7 +463,7 @@ class DLNAServer:
         _, err = await proc.communicate()
         if proc.returncode != 0:
             log.error(f"seek 转码失败: {err.decode(errors='ignore')[:200]}")
-            return src
+            return None
         return out
 
     async def _on_volume(self, r: DLNARenderer, volume: int):

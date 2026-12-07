@@ -12,6 +12,7 @@ import logging
 import os
 import subprocess
 import time
+import uuid
 from urllib.parse import quote, unquote
 
 from .config import Config, Speaker
@@ -207,13 +208,15 @@ class MediaService:
             f.write(data)
         return path
 
-    async def convert_buffer(self, src: str, fmt_hint: str = "") -> str:
-        """把缓冲文件转成 mp3（音箱型号不支持原始格式时）"""
+    async def convert_buffer(self, src: str) -> str | None:
+        """将第一条音轨转成可供音箱播放的 MP3。"""
         out = src.rsplit(".", 1)[0] + "_c.mp3"
         if os.path.exists(out):
             return out
-        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src,
-               "-vn", "-codec:a", "libmp3lame", "-b:a", "192k", out]
+        tmp = f"{out}.{uuid.uuid4().hex}.part"
+        cmd = ["ffmpeg", "-y", "-loglevel", "error", "-protocol_whitelist", "file",
+               "-i", src, "-map", "0:a:0", "-vn", "-ac", "2",
+               "-codec:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", tmp]
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
@@ -221,11 +224,15 @@ class MediaService:
             _, err = await proc.communicate()
             if proc.returncode != 0:
                 log.error(f"缓冲转码失败: {err.decode(errors='ignore')[:200]}")
-                return src
+                return None
+            os.replace(tmp, out)
             return out
         except Exception as e:
             log.error(f"缓冲转码异常: {e}")
-            return src
+            return None
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
 
     # ---------------- 缓存清理 ----------------
     def cleanup_cache(self, max_age_hours: int = 24, max_files: int = 500) -> int:

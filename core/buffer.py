@@ -39,8 +39,7 @@ class MediaBuffer:
                     self.content_type = resp.headers.get("Content-Type", "")
                     async for chunk in resp.content.iter_chunked(64 * 1024):
                         if len(self.data) + len(chunk) > BUFFER_MAX_SIZE:
-                            log.warning("缓冲超过上限，停止下载")
-                            break
+                            raise ValueError("媒体大小超过缓冲上限")
                         self.data.extend(chunk)
             self.complete = True
             log.info(f"缓冲完成: {self.url[:80]}... ({len(self.data)} bytes, {self.content_type})")

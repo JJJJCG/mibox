@@ -78,6 +78,9 @@ docker compose up -d --build
 
 ## 注意事项
 
+通过 DLNA 投放 MP4、MKV、WebM 等视频时，服务会先缓冲完整文件，再用 FFmpeg
+将第一条音轨转成 MP3 交给音箱播放。每个文件上限为 200 MiB，无音轨的视频会返回播放失败。
+
 1. **必须 host 网络**。SSDP 要绑 UDP 1900 收组播，bridge 模式下 DLNA 发现会完全失效。
 2. **`MIBOX_HOSTNAME` 必须正确**。音箱是自己去拉 URL 的，这个地址写错就会播不出声。
 3. **部分型号不支持无损**：`L05B / L05C / LX06 / L16A` 遇到 flac 等格式会自动用 ffmpeg 转 mp3，
