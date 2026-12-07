@@ -384,14 +384,15 @@ class DLNAServer:
 
         path = self.media.save_buffer(token, bytes(buf.data))
         extract = _requires_audio_extraction(r.uri, r.uri_metadata, buf.content_type)
-        if extract or r.player.speaker.needs_conversion():
-            converted = await self.media.convert_buffer(path)
-            if token != r.uri_token:
-                self._delete_token_files(token)
+        if extract:
+            path = await self.media.copy_buffer_audio(path)
+            if not path:
                 return False
-            if extract and not converted:
-                return False
-            path = converted or path
+        elif r.player.speaker.needs_conversion():
+            path = await self.media.convert_buffer(path) or path
+        if token != r.uri_token:
+            self._delete_token_files(token)
+            return False
         url = f"{self.config.base_url()}/cache/{os.path.basename(path)}"
         duration = self.media.get_duration(path)
         return await self._deliver(r, url, duration)
@@ -441,7 +442,7 @@ class DLNAServer:
             pass
 
     async def _on_seek(self, r: DLNARenderer, offset: int) -> bool:
-        """seek：从偏移位置重新编码一段再投递"""
+        """从偏移处重新投递；视频仍使用原音轨。"""
         token = getattr(r, "uri_token", "")
         buf = self.buffers.get(token) if token else None
         if buf is None:
@@ -450,7 +451,10 @@ class DLNAServer:
         if token != r.uri_token or not buf.ok():
             return False
         src = self.media.save_buffer(token, bytes(buf.data))
-        out = await self._ffmpeg_seek(src, offset)
+        if _requires_audio_extraction(r.uri, r.uri_metadata, buf.content_type):
+            out = await self.media.copy_buffer_audio(src, offset)
+        else:
+            out = await self._ffmpeg_seek(src, offset)
         if token != r.uri_token:
             self._delete_token_files(token)
             return False

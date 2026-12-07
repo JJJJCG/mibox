@@ -28,6 +28,16 @@ _ARTIST_KEYS = (
 )
 _ALBUM_KEYS = ("album", "TALB", "ALBUM", "WM/AlbumTitle", "\xa9alb")
 
+# FFprobe codec_name -> (音频扩展名, FFmpeg 封装器)。AAC 使用 ADTS，
+# 避免让音箱再解析 MP4 容器。
+_COPY_FORMATS = {
+    "aac": ("aac", "adts"), "mp3": ("mp3", "mp3"),
+    "flac": ("flac", "flac"), "opus": ("ogg", "ogg"),
+    "vorbis": ("ogg", "ogg"), "alac": ("m4a", "ipod"),
+    "pcm_s16le": ("wav", "wav"), "pcm_s24le": ("wav", "wav"),
+    "pcm_s32le": ("wav", "wav"), "pcm_u8": ("wav", "wav"),
+}
+
 
 def _first_text(tags, keys) -> str:
     """从标签里按 keys 顺序取第一个非空值，统一成字符串"""
@@ -208,21 +218,54 @@ class MediaService:
             f.write(data)
         return path
 
+    async def copy_buffer_audio(self, src: str, offset: int = 0) -> str | None:
+        """只复制第一条音轨，按原始编码选封装；不支持时返回失败。"""
+        probe = ["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                 "-select_streams", "a:0", "-show_entries", "stream=codec_name",
+                 "-of", "default=nw=1:nk=1", src]
+        codec_bytes = await self._run_buffer_tool(probe)
+        if codec_bytes is None:
+            return None
+        codec = codec_bytes.decode().strip()
+        if codec not in _COPY_FORMATS:
+            log.error("无法原样提取音轨: %s", codec or "没有音轨")
+            return None
+        ext, muxer = _COPY_FORMATS[codec]
+        stem = os.path.splitext(src)[0]
+        out = f"{stem}_audio_{offset}.{ext}"
+        seek = ["-ss", str(offset)] if offset else []
+        return await self._write_buffer_audio(
+            src, out, [*seek, "-c:a", "copy", "-f", muxer])
+
     async def convert_buffer(self, src: str) -> str | None:
         """将第一条音轨转成可供音箱播放的 MP3。"""
         out = src.rsplit(".", 1)[0] + "_c.mp3"
+        return await self._write_buffer_audio(
+            src, out, ["-ac", "2", "-c:a", "libmp3lame", "-b:a", "192k", "-f", "mp3"])
+
+    async def _write_buffer_audio(self, src: str, out: str, options: list[str]) -> str | None:
         if os.path.exists(out):
             return out
         tmp = f"{out}.{uuid.uuid4().hex}.part"
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-protocol_whitelist", "file",
-               "-i", src, "-map", "0:a:0", "-vn", "-ac", "2",
-               "-codec:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", tmp]
+               "-i", src, "-map", "0:a:0", "-vn", *options, tmp]
+        try:
+            if await self._run_buffer_tool(cmd) is None:
+                return None
+            os.replace(tmp, out)
+            return out
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+    @staticmethod
+    async def _run_buffer_tool(cmd: list[str]) -> bytes | None:
         try:
             proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+                *cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
             try:
-                _, err = await proc.communicate()
+                output, err = await proc.communicate()
             except asyncio.CancelledError:
                 if proc.returncode is None:
                     try:
@@ -232,16 +275,12 @@ class MediaService:
                 await proc.communicate()
                 raise
             if proc.returncode != 0:
-                log.error(f"缓冲转码失败: {err.decode(errors='ignore')[:200]}")
+                log.error("%s 处理缓冲失败: %s", cmd[0], err.decode(errors="ignore")[:200])
                 return None
-            os.replace(tmp, out)
-            return out
-        except Exception as e:
-            log.error(f"缓冲转码异常: {e}")
+            return output
+        except OSError as e:
+            log.error("%s 处理缓冲异常: %s", cmd[0], e)
             return None
-        finally:
-            if os.path.exists(tmp):
-                os.remove(tmp)
 
     # ---------------- 缓存清理 ----------------
     def cleanup_cache(self, max_age_hours: int = 24, max_files: int = 500) -> int:
@@ -255,7 +294,6 @@ class MediaService:
             return 0
 
         now = time.time()
-        markers = ("buf_", "_seek", "_c.mp3")
         temps: list[tuple[float, str]] = []
 
         for name in os.listdir(root):
@@ -268,9 +306,8 @@ class MediaService:
                 except OSError:
                     pass
                 continue
-            if not name.endswith(".mp3"):
-                continue
-            if not any(m in name for m in markers):
+            legacy_mp3 = name.endswith(".mp3") and ("_seek" in name or name.endswith("_c.mp3"))
+            if not name.startswith("buf_") and not legacy_mp3:
                 continue
             try:
                 temps.append((os.path.getmtime(p), p))

@@ -79,8 +79,10 @@ docker compose up -d --build
 ## 注意事项
 
 通过 DLNA 投放 MP4、MKV、WebM 等视频时，服务会先缓冲完整文件，再用 FFmpeg
-将第一条音轨转成 MP3 交给音箱播放。每个文件上限为 200 MiB。
-Play 请求会立即确认，准备期间状态为 `TRANSITIONING`。若视频没有音轨或转码失败，
+原样复制第一条音轨交给音箱播放，拖动进度时也保留原始编码。AAC 输出为 ADTS（.aac），
+MP3、FLAC 保持原格式，Opus/Vorbis 使用 Ogg，ALAC 使用 M4A，常见整数 PCM 使用 WAV。
+音箱需支持相应的编码和封装。每个文件上限为 200 MiB。
+Play 请求会立即确认，准备期间状态为 `TRANSITIONING`。若视频没有音轨、编码未列入支持范围或提取失败，
 控制端可通过 GetTransportInfo 读到 `STOPPED` 和 `ERROR_OCCURRED`。
 
 1. **必须 host 网络**。SSDP 要绑 UDP 1900 收组播，bridge 模式下 DLNA 发现会完全失效。
