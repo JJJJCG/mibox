@@ -64,7 +64,7 @@ class LocalController:
     def status_trusted(self) -> bool:
         return True
 
-    async def play_url(self, url: str, continue_play: bool = True) -> bool:
+    async def play_url(self, url: str, continue_play: bool = True, *, direct_url: bool = False) -> bool:
         return bool(url)
 
     async def pause(self, url: str = "") -> bool:

@@ -4,23 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from contextlib import suppress
+from pathlib import Path
 
 from core.config import Config
 from core.const import NON_LOSSLESS_HARDWARE
 from core.player import Player, QueueItem
-from .stream import LiveStream
+from .stream import PREBUFFER, LiveStream
 
 log = logging.getLogger("mibox")
 
-# stdout 的原始格式固定为 44.1 kHz / S16LE / 双声道。
-ENCODER = (
-    "ffmpeg", "-nostdin", "-loglevel", "error", "-probesize", "32",
-    "-analyzeduration", "0", "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "pipe:0",
-    "-c:a", "libmp3lame", "-b:a", "192k", "-reservoir", "0", "-write_xing", "0",
-    "-id3v2_version", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1",
-)
+# 按 AirPlay 直播解码能力选择格式，音乐接口型号与触屏型号并不相同。
+MP3_SCREENS = {"X08C", "X08E", "X8F", "X08A", "X10A", "OH11", "X6A", "X4B",
+               "LX04", "L04M", "X8S", "OH27", "OH8"}
 GAP_SECONDS = 12.0
 
 
@@ -33,8 +29,11 @@ class AirPlayReceiver:
         self.audio_format = config.airplay_format
         if self.audio_format == "auto":
             speaker = self.player.speaker if self.player else None
-            needs_mp3 = speaker and (speaker.force_convert or speaker.hardware in NON_LOSSLESS_HARDWARE)
+            needs_mp3 = speaker and (
+                speaker.force_convert or (speaker.hardware or "").upper() in MP3_SCREENS | NON_LOSSLESS_HARDWARE
+            )
             self.audio_format = "mp3" if needs_mp3 else "wav"
+        self.hardware = self.player.speaker.hardware if self.player else ""
         self.stream: LiveStream | None = None
         self._task: asyncio.Task | None = None
         self._delivery: asyncio.Task | None = None
@@ -49,6 +48,9 @@ class AirPlayReceiver:
             "speaker": self.player.speaker.name if self.player else "",
             "streaming": bool(stream and not stream.closed),
             "format": self.audio_format,
+            "hardware": self.hardware,
+            "peak_db": stream.peak_db if stream else None,
+            "direct_url": self.config.airplay_direct_url,
             "received_bytes": stream.received if stream else 0,
             "sent_bytes": stream.sent if stream else 0,
             "clients": stream.clients if stream else 0,
@@ -61,28 +63,15 @@ class AirPlayReceiver:
             log.warning(self.error)
             return
         try:
-            cmd = ("shairport-sync", "-c", "/dev/null", "-a", self.name,
-                   "-p", str(self.config.airplay_port), "-o", "stdout")
-            if self.audio_format == "wav":
-                source = await asyncio.create_subprocess_exec(
-                    *cmd, stdout=asyncio.subprocess.PIPE)
-                self._children.append(source)
-                reader = source.stdout
-            else:
-                read_fd, write_fd = os.pipe()
-                try:
-                    source = await asyncio.create_subprocess_exec(*cmd, stdout=write_fd)
-                    self._children.append(source)
-                    encoder = await asyncio.create_subprocess_exec(
-                        *ENCODER, stdin=read_fd, stdout=asyncio.subprocess.PIPE)
-                    self._children.append(encoder)
-                    reader = encoder.stdout
-                finally:
-                    os.close(read_fd)
-                    os.close(write_fd)
-            log.info("AirPlay 接收器就绪 · %s → %s · %s",
-                     self.name, self.player.speaker.name, self.audio_format)
-            self._task = asyncio.create_task(self._run(reader))
+            conf = Path(__file__).with_name("shairport.conf")
+            source = await asyncio.create_subprocess_exec(
+                "shairport-sync", "-c", str(conf), "-a", self.name,
+                "-p", str(self.config.airplay_port), "-o", "stdout",
+                stdout=asyncio.subprocess.PIPE)
+            self._children.append(source)
+            log.info("AirPlay 接收器就绪 · %s → %s (%s) · %s",
+                     self.name, self.player.speaker.name, self.hardware, self.audio_format)
+            self._task = asyncio.create_task(self._run(source.stdout))
         except (OSError, ValueError) as exc:
             self.error = f"AirPlay 启动失败：{exc}"
             log.warning(self.error)
@@ -95,6 +84,9 @@ class AirPlayReceiver:
                 await player.end_cast()
             if stream.closed:
                 return
+            mode = "URL 直投" if self.config.airplay_direct_url else "普通音频"
+            log.info("AirPlay 投递 · 型号 %s · %s · %s · 峰值 %s dBFS",
+                     self.hardware, mode, stream.format, stream.peak_db)
             url = f"{self.config.base_url()}/airplay/{stream.token}.{stream.format}"
             item = QueueItem(name=f"AirPlay · {self.name}", url=url, source="airplay",
                              live=True, on_finished=stream.close)
@@ -144,15 +136,14 @@ class AirPlayReceiver:
                 if self.stream is None:
                     self.error = ""
                     self.stream = LiveStream(self.audio_format)
-                if self.audio_format == "wav":
-                    # 4 字节是一个立体声采样帧，重连或跳过旧数据后必须保持对齐。
-                    data = carry + data
-                    end = len(data) - len(data) % 4
-                    data, carry = data[:end], data[end:]
+                # 两种输出共用一个 PCM 缓冲，每次写入完整的立体声采样帧。
+                data = carry + data
+                end = len(data) - len(data) % 4
+                data, carry = data[:end], data[end:]
                 # 网页停止或手动点歌后，持续到来的旧音频不应重新抢占音箱。
                 self.stream.write(data)
                 if (not self._delivery and not self.stream.closed
-                        and self.stream.buffered >= self.stream.byte_rate // 4):
+                        and self.stream.buffered >= PREBUFFER):
                     self._delivery = asyncio.create_task(self._deliver(self.stream))
         finally:
             await self._finish(self.error or "接收器停止")

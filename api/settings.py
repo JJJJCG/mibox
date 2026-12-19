@@ -118,6 +118,7 @@ async def api_get_config(state: Runtime):
         "airplay_did": cfg.airplay_did,
         "airplay_port": cfg.airplay_port,
         "airplay_format": cfg.airplay_format,
+        "airplay_direct_url": cfg.airplay_direct_url,
         "outputs": [{"did": p.speaker.did, "name": p.speaker.name}
                     for p in state.players.values()],
         "enable_voice": cfg.enable_voice,
@@ -153,6 +154,8 @@ async def api_save_config(state: Runtime, request: Request):
             raise HTTPException(status_code=400, detail="AirPlay 端口范围为 1024–65535")
     if "airplay_format" in data and data["airplay_format"] not in ("auto", "wav", "mp3"):
         raise HTTPException(status_code=400, detail="AirPlay 输出格式应为 auto、wav 或 mp3")
+    if "airplay_direct_url" in data and type(data["airplay_direct_url"]) is not bool:
+        raise HTTPException(status_code=400, detail="AirPlay 直投开关格式错误")
     for field in ("airplay_name", "airplay_did"):
         if field in data and not isinstance(data[field], str):
             raise HTTPException(status_code=400, detail="AirPlay 名称或设备格式错误")
@@ -163,6 +166,7 @@ async def api_save_config(state: Runtime, request: Request):
         "account", "password", "cookie", "mi_did", "hostname",
         "web_port", "dlna_port", "music_path", "default_volume",
         "enable_airplay", "airplay_did", "airplay_name", "airplay_port", "airplay_format",
+        "airplay_direct_url",
         "enable_dlna", "enable_voice", "enable_ha", "ha_url",
         "ha_token", "ha_control", "ha_poll_sec", "pull_ask_sec",
         "ai_enabled", "ai_keywords", "ai_url", "ai_token", "ai_timeout",

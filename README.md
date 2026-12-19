@@ -84,12 +84,15 @@ Play 请求会立即确认，准备期间状态为 `TRANSITIONING`。若视频�
 
 ## AirPlay 音频接收
 
-使用 [Shairport Sync](https://github.com/mikebrady/shairport-sync/tree/4.3.7) 接收经典 AirPlay 音频。参考 [MiAir 的音频输出方式](https://github.com/KiriChen-Wind/MiAir/blob/main/miair/airplay/audio_stream.py)，自动模式优先使用 44.1 kHz 双声道 WAV。L05B、L05C、LX06、L16A 以及启用强制转码的音箱使用 192 kbps MP3。后台可以手动指定格式。启动时先缓冲约 0.25 秒，每次重连都能从内存缓冲区读取音频。
+使用 [Shairport Sync](https://github.com/mikebrady/shairport-sync/tree/4.3.7) 接收经典 AirPlay 音频。参考 [MiAir 的投递方式](https://github.com/KiriChen-Wind/MiAir/blob/main/miair/speaker.py) 和 [miair-next 的分型号策略](https://github.com/deerwan/miair-next/commit/cbb61d18792f8b0fe32d9cfa7f4688a34e131fec)，直播按普通音频投递。自动模式下 OH2、OH2P 等使用 44.1 kHz 双声道 WAV。X08C 等触屏型号、L05B、L05C、LX06、L16A 及启用强制转码的音箱使用 128 kbps MP3。后台可以手动指定格式。
+
+接收器保留投送端音量和静音控制，采用 30 dB 的软件音量范围。首次检测到声音后先缓冲约 0.25 秒，再按采样速率发送。每次重连都会生成新的 WAV 文件头或从完整的 MP3 帧开始。AirPlay 的编码选项不影响曲库 FLAC。
 
 1. 在「后台 → 配置 → AirPlay 音频接收」启用接收器，填写名称，指定一台已启用音箱。默认选择第一台，指定的设备离线时不会改投其他设备。
 2. 保存并应用重启。确认后台显示「等待投送」。iPhone、iPad 或 Mac 与主机需在同一局域网，网络需允许 mDNS 组播。接收器没有配对口令，请只在可信网络使用。
 3. 从苹果设备的音频输出列表选择上述名称。直播由输入源管理，音箱上报空闲不会关闭地址。输入连续中断 12 秒后回收会话。网页停止或手动点歌会立即关闭地址，原投放连续传输时不会抢回音箱。此时要再次投放，请先断开约 3 秒再连接。
-4. 找不到接收器时检查主机网络模式、端口占用和 `docker compose logs mibox`。如果没有声音，查看后台的接收量、发送量和连接数。接收量增长但没有连接时检查音箱能否访问 `MIBOX_HOSTNAME` 与 Web 端口。如果已有持续发送的数据仍无声，尝试切换 WAV 与 MP3 并保存重启。日志会记录每次取流、发送字节数和会话结束原因。部分型号可能无法播放无固定长度的 HTTP 直播流。
+4. 无声时先看后台的输入峰值。如果播放音乐时持续显示「未检测到有效声音」，检查投送端音量、静音和播放状态。已有峰值但连接数持续为零时，检查音箱能否访问 `MIBOX_HOSTNAME` 和 Web 端口。
+5. 如果有输入峰值且发送量持续增长，先确认音箱音量。仍无声时，在后台勾选「AirPlay 直接投递 URL」并保存重启，保持原格式重试。直投使用 `player_play_url`，只影响 AirPlay。部分固件对实时流的兼容性不同，可再单独尝试切换格式。日志中的音频时长表示服务端写出量，不能确认音箱已解码或出声。
 
 仅支持经典 AirPlay 音频。视频镜像、AirPlay 2 多房间和无延迟同步均不在支持范围内。接收与音箱缓冲会叠加延时，适合听音乐。
 
@@ -272,6 +275,7 @@ tests/       单元测试、音频与浏览器集成测试
 | `MIBOX_AIRPLAY_NAME` / `MIBOX_AIRPLAY_PORT` | 接收器名称和控制端口，默认 MiBox / 5000 |
 | `MIBOX_AIRPLAY_DID` | 单台目标音箱 DID，留空使用第一台启用的音箱 |
 | `MIBOX_AIRPLAY_FORMAT` | 音箱接收格式，`auto`（默认）、`wav` 或 `mp3` |
+| `MIBOX_AIRPLAY_DIRECT_URL` | 对 AirPlay 强制使用 `player_play_url` 投递，默认关闭 |
 | `MIBOX_HA_URL` / `MIBOX_HA_TOKEN` | Home Assistant |
 | `MIBOX_HA_CONTROL` / `MIBOX_HA_POLL_SEC` | 用 HA 实体接管播放控制 / HA 状态读取间隔（默认 2 秒） |
 | `MIBOX_AI_ENABLED` | 开启 AI 桥接 |

@@ -160,7 +160,12 @@ class Player:
 
         # 重新投递前解除中断标记，否则音箱会被自己上一次的"断流"挡住
         self.controller.release(item.url)
-        ok = await self.controller.play_url(item.url)
+        if item.live and item.source == "airplay":
+            # 直播没有曲目列表和下一首。不要给播放器设置 MUSIC 标记。
+            ok = await self.controller.play_url(
+                item.url, continue_play=False, direct_url=self.config.airplay_direct_url)
+        else:
+            ok = await self.controller.play_url(item.url)
         if seq != self._seq or item is not self.cur_item:
             return False
         if not ok:
@@ -177,7 +182,8 @@ class Player:
         self._paused_pos = 0.0
         if not item.live:
             self._schedule_next()
-        log.info(f"[{self.speaker.name}] 播放: {item.name} ({item.duration}s)")
+        duration = "直播" if item.live else f"{item.duration}s"
+        log.info(f"[{self.speaker.name}] 播放: {item.name} ({duration})")
         return True
 
     def _schedule_next(self, wait: float | None = None):

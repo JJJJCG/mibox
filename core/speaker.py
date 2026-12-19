@@ -66,14 +66,20 @@ class SpeakerController:
         """
         return (not self.ha_active) or self.ha.seen_playing
 
-    async def play_url(self, url: str, continue_play: bool = True) -> bool:
+    async def play_url(self, url: str, continue_play: bool = True, *, direct_url: bool = False) -> bool:
         """让音箱播放指定 URL"""
         try:
             await self.auth.ensure_login()
             mina = self.auth.get_mina()
             if mina is None:
                 return False
-            if self.speaker.use_music_api():
+            if direct_url:
+                # miservice 的 play_by_url 会按型号重定向到音乐接口。
+                # 明确选择直投时直接发送同一个 player_play_url 请求。
+                ret = await mina.ubus_request(
+                    self.device_id, "player_play_url", "mediaplayer",
+                    {"url": url, "type": 2, "media": "app_ios"})
+            elif self.speaker.use_music_api():
                 if continue_play:
                     ret = await mina.play_by_music_url(
                         self.device_id, url, _type=1, audio_id=DEFAULT_AUDIO_ID
@@ -88,7 +94,12 @@ class SpeakerController:
             if self.ha_active:
                 # 刚投递，HA 缓存里的旧状态不作数，让状态对齐读到新的
                 self.ha.invalidate()
-            return ret is not None
+            if isinstance(ret, dict):
+                data = ret.get("data")
+                if ret.get("code", 0) != 0 or (isinstance(data, dict) and data.get("code", 0) != 0):
+                    log.warning("[%s] 音箱拒绝播放请求", self.speaker.name)
+                    return False
+            return ret is not None and ret is not False
         except Exception as e:
             log.error(f"play_url 失败 ({self.speaker.name}): {e}")
             return False

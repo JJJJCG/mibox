@@ -14,7 +14,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import HTTPException
 
-from airplay.receiver import AirPlayReceiver, ENCODER, LiveStream
+from airplay.receiver import AirPlayReceiver
+from airplay.stream import LiveStream
 from airplay.routes import live_audio
 from core.config import Config, Speaker
 from core.media import MediaService
@@ -262,18 +263,21 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_live_session_no_timer_and_cannot_stop_next_source(self):
         receiver = self.receiver
-        stream = receiver.stream = LiveStream()
-        stream.write(b"mp3")
+        stream = receiver.stream = LiveStream("wav")
+        stream.write(b"abcd")
         await receiver._deliver(stream)
         self.assertIsNone(self.p._timer)
         self.assertIn(stream.token, self.p.cur_item.url)
-        self.assertEqual(await anext(stream.read()), b"mp3")
+        chunks = stream.read()
+        self.assertTrue((await anext(chunks)).startswith(b"RIFF"))
+        self.assertEqual(await anext(chunks), b"abcd")
+        await chunks.aclose()
         await self.p.play_songs(self.songs)
         self.assertTrue(stream.closed)
         await receiver._finish()
         self.assertEqual(self.p.state, "playing")
         self.assertEqual(self.p.cur_item.song, self.songs[0])
-        stream = receiver.stream = LiveStream()
+        stream = receiver.stream = LiveStream("wav")
         await receiver._deliver(stream)
         await self.p.pause()
         self.assertTrue(stream.closed)
@@ -288,8 +292,10 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
 
     def test_airplay_format_selection(self):
         self.assertEqual(self.receiver.audio_format, "wav")
-        self.p.speaker.hardware = "L05B"
-        self.assertEqual(AirPlayReceiver(self.cfg, self.state.players).audio_format, "mp3")
+        for model, fmt in (("L05B", "mp3"), ("X08C", "mp3"), ("OH2", "wav"), ("OH2P", "wav")):
+            self.p.speaker.hardware = model
+            self.assertEqual(AirPlayReceiver(self.cfg, self.state.players).audio_format, fmt)
+        self.p.speaker.hardware = "X08C"
         self.cfg.airplay_format = "wav"
         self.assertEqual(AirPlayReceiver(self.cfg, self.state.players).audio_format, "wav")
 
@@ -338,27 +344,6 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as err:
             await live_audio(self.state, filename, SimpleNamespace(method="GET"))
         self.assertEqual(err.exception.status_code, 404)
-
-    @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
-    async def test_pcm_is_encoded_and_live_url_is_delivered(self):
-        self.receiver.audio_format = "mp3"
-        proc = await asyncio.create_subprocess_exec(
-            *ENCODER, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-        )
-        mp3, _ = await proc.communicate(bytes(44100 * 4))
-        self.assertEqual(proc.returncode, 0)
-        self.assertGreater(len(mp3), 16000)
-        reader = asyncio.StreamReader()
-        self.receiver._task = asyncio.create_task(self.receiver._run(reader))
-        reader.feed_data(mp3)
-        async with asyncio.timeout(3):
-            while not self.p.cur_item:
-                await asyncio.sleep(0.01)
-        self.assertTrue(self.p.cur_item.live)
-        self.assertTrue(self.p.cur_item.url.endswith(".mp3"))
-        self.assertEqual(await anext(self.receiver.stream.read()), mp3[:4096])
-        await self.receiver.stop()
-        self.assertIsNone(self.p.cur_item)
 
     @unittest.skipUnless(shutil.which("shairport-sync") and shutil.which("ffmpeg"), "requires receiver")
     async def test_classic_receiver_rtsp_and_shutdown(self):

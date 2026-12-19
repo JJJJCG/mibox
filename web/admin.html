@@ -131,7 +131,8 @@
           <option value="mp3">MP3 · 兼容模式</option>
         </select></div>
       </div>
-      <div class="hint">支持经典 AirPlay 音频。仅在可信局域网开启，同网设备可直接投送。保存并重启后，在苹果设备上选择上面的接收器名称。</div>
+      <label><input type="checkbox" id="airDirect"> AirPlay 直接投递 URL</label>
+      <div class="hint">默认按音箱型号投递。若输入峰值和发送量正常但音箱仍无声，可勾选直投并保存重启。仅影响 AirPlay。请只在可信局域网开启接收器。</div>
       <div id="airStatus" class="hint" role="status"></div>
     </div>
     <div class="card">
@@ -273,10 +274,12 @@ async function refresh(){
     setBadge('badgeLogin', st.logged_in?'已登录':'未登录', st.logged_in?'ok':'err');
     document.getElementById('badgeHost').textContent = st.hostname+':'+st.web_port;
     const air = st.airplay || {};
-    const traffic = air.streaming ? ` · 接收 ${Math.round(air.received_bytes/1024)} KiB · 已发送 ${Math.round(air.sent_bytes/1024)} KiB · ${air.clients} 个连接` : '';
+    const level = air.peak_db==null ? '未检测到有效声音，请检查投送端音量' : `输入峰值 ${air.peak_db} dBFS`;
+    const traffic = air.streaming ? ` · ${level} · 接收 PCM ${Math.round(air.received_bytes/1024)} KiB · 已发送 ${Math.round(air.sent_bytes/1024)} KiB · ${air.clients} 个连接` : '';
     document.getElementById('airStatus').textContent = air.error ||
       (air.running ? (air.streaming?'正在接收':'等待投送')+' · '+air.name+' → '+air.speaker+
-        ' · '+air.format.toUpperCase()+traffic : '接收器未运行');
+        (air.hardware?' ('+air.hardware+')':'')+' · '+air.format.toUpperCase()+
+        (air.direct_url?' · URL 直投':' · 普通音频')+traffic : '接收器未运行');
     if(st.error){ setBadge('badgeReady', st.error.slice(0,30), 'warn'); }
   }catch(e){ console.warn(e); }
 }
@@ -343,6 +346,7 @@ async function loadConfig(){
   document.getElementById('airName').value = c.airplay_name;
   document.getElementById('airPort').value = c.airplay_port;
   document.getElementById('airFormat').value = c.airplay_format || 'auto';
+  document.getElementById('airDirect').checked = !!c.airplay_direct_url;
   const outputs = document.getElementById('airDid');
   outputs.replaceChildren(new Option('第一台已启用音箱',''));
   for(const p of c.outputs) outputs.add(new Option(p.name||p.did,p.did));
@@ -395,6 +399,7 @@ async function saveConfig(){
     airplay_name:document.getElementById('airName').value.trim() || 'MiBox',
     airplay_port:+document.getElementById('airPort').value,
     airplay_format:document.getElementById('airFormat').value,
+    airplay_direct_url:document.getElementById('airDirect').checked,
     airplay_did:document.getElementById('airDid').value,
     enable_voice:document.getElementById('cfgVoice').checked,
     enable_ha:document.getElementById('cfgHa').checked,

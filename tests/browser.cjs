@@ -169,6 +169,7 @@ const {chromium} = require('playwright-core');
     await page.press('#pw','Enter');
     await page.waitForFunction(()=>document.getElementById('airDid').options.length===2);
     assert.equal(await page.inputValue('#airFormat'),'auto');
+    assert.equal(await page.isChecked('#airDirect'),false);
     assert.deepEqual(errors,[]);
     console.log('Layout, speaker-only volume, search, collapse, original FLAC only, dual start, no periodic seeks, offsets, admin passed');
   } finally { await browser.close(); }
