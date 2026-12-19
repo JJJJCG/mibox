@@ -56,15 +56,15 @@
       <div id="syncPanel" hidden>
         <div class="controls offset">
           <label for="offset">本机时间偏移</label>
-          <output id="offsetValue" for="offset">0.0 秒</output>
+          <output id="offsetValue" for="offset">0.00 秒</output>
           <button class="ghost mini" id="offsetReset">归零</button>
         </div>
         <div class="controls offset">
-          <button class="ghost" id="delay">延后 0.1 秒</button>
-          <input type="range" id="offset" min="-10" max="10" step="0.1" value="0">
-          <button class="ghost" id="advance">提前 0.1 秒</button>
+          <button class="ghost" id="delay">延后 0.05 秒</button>
+          <input type="range" id="offset" min="-2" max="2" step="0.05" value="0">
+          <button class="ghost" id="advance">提前 0.05 秒</button>
         </div>
-        <div class="hint">本机先响就点「延后」，音箱先响就点「提前」。偏移按设备保存。</div>
+        <div class="hint">本机先响就点「延后」，音箱先响就点「提前」。可调范围 ±2 秒，按设备保存。</div>
       </div>
     </div>
     <div class="card">

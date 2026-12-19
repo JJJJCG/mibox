@@ -2,6 +2,8 @@
 const localAudio = document.getElementById('localAudio');
 const offsetSlider = document.getElementById('offset');
 const offsetStep = Number(offsetSlider.step);
+const offsetMin = Number(offsetSlider.min);
+const offsetMax = Number(offsetSlider.max);
 const ticksPerSecond = 1 / offsetStep;
 const gate = document.getElementById('audioGate');
 let track = null, offsetKey = '', offsetSeconds = 0, delayTimer = 0;
@@ -9,15 +11,15 @@ let track = null, offsetKey = '', offsetSeconds = 0, delayTimer = 0;
 function normalizeOffset(value){
   // 旧刻度落在两个新刻度中间时，正负偏移按相同规则向远离零的方向取整。
   const ticks = Math.sign(value)*Math.round(Math.abs(value)*ticksPerSecond);
-  return Math.max(Number(offsetSlider.min), Math.min(Number(offsetSlider.max), ticks/ticksPerSecond));
+  return Math.max(offsetMin, Math.min(offsetMax, ticks/ticksPerSecond));
 }
 
 function showOffset(){
   offsetSlider.value = offsetSeconds;
   document.getElementById('offsetValue').textContent =
-    (offsetSeconds>0?'+':'') + offsetSeconds.toFixed(1)+' 秒';
-  document.getElementById('delay').disabled = offsetSeconds<=-10;
-  document.getElementById('advance').disabled = offsetSeconds>=10;
+    (offsetSeconds>0?'+':'') + offsetSeconds.toFixed(2)+' 秒';
+  document.getElementById('delay').disabled = offsetSeconds<=offsetMin;
+  document.getElementById('advance').disabled = offsetSeconds>=offsetMax;
 }
 
 function setOffset(value){
