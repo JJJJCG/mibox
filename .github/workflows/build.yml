@@ -44,14 +44,35 @@ jobs:
 
       # 仅 linux/amd64：容器必须用 host 网络（SSDP 需绑 UDP 1900 收组播），
       # 目标场景为 x86 主机 / NAS，暂不构建 arm 镜像。
-      - name: Build and push
+      - name: Build amd64 once
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: Test the built image
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          image=$(head -n 1 <<< "$TAGS")
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = amd64
+          docker run --rm "$image" python -m unittest discover -s tests -v
+          docker run -d --name mibox-test -p 127.0.0.1:18080:8080 "$image" python -m tests.web_fixture
+          trap 'docker logs mibox-test && docker rm -f mibox-test' EXIT
+          curl -fsS --retry 8 --retry-connrefused --retry-delay 1 http://127.0.0.1:18080/api/status
+          npm install --no-save --ignore-scripts --no-audit --no-fund playwright-core@1.55.1
+          node tests/browser.cjs
+
+      - name: Publish tested tags
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            if [ -n "$tag" ]; then docker push "$tag"; fi
+          done <<< "$TAGS"

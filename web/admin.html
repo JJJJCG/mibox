@@ -102,7 +102,7 @@
       <h2>模块开关</h2>
       <div class="row">
         <div><label><input type="checkbox" id="cfgDlna"> DLNA 渲染器</label></div>
-        <div><label><input type="checkbox" id="cfgVoice"> 语音指令</label></div>
+        <div><label><input type="checkbox" id="cfgVoice"> 语音轮询（AI 问答、停止 DLNA 投放）</label></div>
         <div><label><input type="checkbox" id="cfgHa"> 接入 Home Assistant（播报）</label></div>
         <div><label><input type="checkbox" id="cfgHaControl"> 用 HA 接管播放控制</label></div>
         <div><label><input type="checkbox" id="cfgAi"> AI 语音桥接</label></div>
@@ -117,6 +117,17 @@
         <div><label>语音轮询间隔（秒）</label><input type="number" id="cfgPull" min="0.5" step="0.5" max="30"></div>
         <div><label>HA 状态读取间隔（秒）</label><input type="number" id="cfgHaPoll" min="0.5" step="0.5" max="30"></div>
       </div>
+    </div>
+    <div class="card">
+      <h2>AirPlay 音频接收</h2>
+      <label><input type="checkbox" id="cfgAirplay"> 允许苹果设备向小爱音箱投送音频</label>
+      <div class="row">
+        <div><label for="airName">接收器名称</label><input type="text" id="airName" maxlength="40" placeholder="MiBox"></div>
+        <div><label for="airDid">目标音箱</label><select id="airDid"></select></div>
+        <div><label for="airPort">TCP 端口</label><input type="number" id="airPort" min="1024" max="65535"></div>
+      </div>
+      <div class="hint">支持经典 AirPlay 音频。仅在可信局域网开启，同网设备可直接投送。保存并重启后，在苹果设备上选择上面的接收器名称。</div>
+      <div id="airStatus" class="hint" role="status"></div>
     </div>
     <div class="card">
       <h2>Home Assistant</h2>
@@ -256,6 +267,9 @@ async function refresh(){
       st.booting ? 'warn' : (st.xiaomi_ready ? 'ok' : (st.ready ? 'warn' : 'err')));
     setBadge('badgeLogin', st.logged_in?'已登录':'未登录', st.logged_in?'ok':'err');
     document.getElementById('badgeHost').textContent = st.hostname+':'+st.web_port;
+    const air = st.airplay || {};
+    document.getElementById('airStatus').textContent = air.error ||
+      (air.running ? (air.streaming?'正在接收':'等待投送')+' · '+air.name+' → '+air.speaker : '接收器未运行');
     if(st.error){ setBadge('badgeReady', st.error.slice(0,30), 'warn'); }
   }catch(e){ console.warn(e); }
 }
@@ -318,6 +332,16 @@ async function loadConfig(){
   document.getElementById('cfgDlnaPort').value = c.dlna_port;
   document.getElementById('cfgMusicPath').value = c.music_path||'';
   document.getElementById('cfgDlna').checked = c.enable_dlna;
+  document.getElementById('cfgAirplay').checked = c.enable_airplay;
+  document.getElementById('airName').value = c.airplay_name;
+  document.getElementById('airPort').value = c.airplay_port;
+  const outputs = document.getElementById('airDid');
+  outputs.replaceChildren(new Option('第一台已启用音箱',''));
+  for(const p of c.outputs) outputs.add(new Option(p.name||p.did,p.did));
+  if(c.airplay_did && !c.outputs.some(p=>p.did===c.airplay_did)){
+    outputs.add(new Option('当前不可用 · '+c.airplay_did,c.airplay_did));
+  }
+  outputs.value = c.airplay_did;
   document.getElementById('cfgVoice').checked = c.enable_voice;
   document.getElementById('cfgHa').checked = c.enable_ha;
   document.getElementById('cfgHaControl').checked = c.ha_control;
@@ -359,6 +383,10 @@ async function saveConfig(){
     dlna_port:+document.getElementById('cfgDlnaPort').value,
     music_path:document.getElementById('cfgMusicPath').value,
     enable_dlna:document.getElementById('cfgDlna').checked,
+    enable_airplay:document.getElementById('cfgAirplay').checked,
+    airplay_name:document.getElementById('airName').value.trim() || 'MiBox',
+    airplay_port:+document.getElementById('airPort').value,
+    airplay_did:document.getElementById('airDid').value,
     enable_voice:document.getElementById('cfgVoice').checked,
     enable_ha:document.getElementById('cfgHa').checked,
     ha_control:document.getElementById('cfgHaControl').checked,
@@ -377,11 +405,13 @@ async function saveConfig(){
   if(tk) body.ha_token = tk;
   const at = document.getElementById('aiToken').value;
   if(at) body.ai_token = at;
-  await post('/api/config', body);
+  try{ await post('/api/config', body); }
+  catch(e){ toast('配置未保存 · '+e.message,true); return; }
   document.getElementById('cfgMsg').textContent = '已保存，点击"应用并重启服务"生效';
 }
 async function doRestart(){
   const r = await post('/api/restart');
+  if(r.ok) await loadConfig();
   document.getElementById('cfgMsg').textContent = r.ok?'已重启':('失败: '+r.error);
   refresh();
 }
@@ -443,7 +473,8 @@ async function saveAi(){
   const at = document.getElementById('aiToken').value;
   if(at) body.ai_token = at;
   try{
-    await post('/api/config', body);
+    try{ await post('/api/config', body); }
+  catch(e){ toast('配置未保存 · '+e.message,true); return; }
     document.getElementById('aiMsg').textContent = '已保存，点击"应用并重启服务"生效';
   }catch(e){ document.getElementById('aiMsg').textContent = '保存失败: '+e.message; }
 }

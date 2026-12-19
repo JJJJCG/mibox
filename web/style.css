@@ -122,3 +122,28 @@ button.danger{color:var(--err)}
   .toast{bottom:88px;max-width:88vw}
   #gate{margin:6vh 12px}
 }
+
+.searchbar,.offset{display:flex;align-items:center;gap:8px}
+.searchbar input,.offset input{flex:1;min-width:0}
+.searchbar button,.offset button{flex-shrink:0}
+#syncPanel{background:var(--accent-soft);border-radius:var(--radius);margin-top:14px;
+  max-width:520px;padding:12px 14px}
+.offset{flex-wrap:nowrap}
+.offset:first-child,.offset label{margin:0}
+.offset label{color:var(--text);font-size:13px;font-weight:600}
+.offset output{font-variant-numeric:tabular-nums;color:var(--accent);margin-left:auto}
+.offset input{accent-color:var(--accent)}
+.tgl[aria-expanded=true]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
+#moreSongs{margin-top:12px}
+.libview{overflow-wrap:anywhere}
+@media(max-width:640px){
+  .ops{white-space:normal}
+  .ops button{white-space:nowrap;padding:6px 8px;margin:2px 0}
+  .grouptable .ops{width:auto!important}
+  .songtable td:first-child,.songtable td:nth-child(5){display:none}
+  .songtable td.ops{min-width:80px}
+  .sublist{padding:8px}
+  .offset button,.searchbar button{padding:8px}
+  .libtabs button{padding:7px 10px}
+  #syncPanel{padding:10px}
+}

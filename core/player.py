@@ -1,6 +1,6 @@
 """统一播放队列引擎
 
-语音点歌和 DLNA 推送都进同一个队列，避免两个来源互相打断。
+手动点歌、文件投放和实时音频共用音箱控制器。
 每台音箱一个 Player 实例。
 """
 
@@ -38,7 +38,8 @@ class QueueItem:
     name: str
     url: str = ""        # 最终投递给音箱的 URL
     duration: int = 0
-    source: str = "local"   # local | dlna
+    source: str = "local"   # local | dlna | airplay
+    live: bool = False
     song: object = None     # 关联的 Song（本地歌曲）
     on_finished: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
@@ -47,7 +48,7 @@ class QueueItem:
         # url 供本机播放直接喂给 <audio>；rel 供界面回定位曲目
         if self.song is not None:
             d["rel"] = getattr(self.song, "rel", "")
-        if self.url:
+        if self.url and not self.live:
             d["url"] = self.url
         return d
 
@@ -97,7 +98,7 @@ class Player:
     def _cancel_timer(self):
         """取消待触发的切歌定时器
 
-        坑：`next()` 既可能被外部（语音/接口）调用，也可能由定时器自己触发
+        坑：`next()` 既可能被外部（控制端）调用，也可能由定时器自己触发
         （`_runner` -> `next(auto=True)`）。后者是"在当前任务里 cancel 当前
         任务"，会把正在跑的 `next()` 自己取消掉——它会在第一个 await（真实
         的投递网络调用）处抛 CancelledError 静默退出，于是歌永远切不到下
@@ -119,29 +120,40 @@ class Player:
         if song is not None:
             item.duration = song.duration or self.media.get_duration(song.path)
             item.url = await self.media.ensure_playable(self.speaker, song.path)
-        if not item.duration:
+        if not item.duration and not item.live:
             item.duration = 180  # 兜底：拿不到时长时 3 分钟后切下一首
 
     async def _play_current(self) -> bool:
         item = self.cur_item
         if item is None:
             return False
+        self.state = "loading"
+        self._seq += 1
+        seq = self._seq
         await self._resolve(item)
+        if seq != self._seq or item is not self.cur_item:
+            return False
         if not item.url:
+            self.state = "idle"
             return False
 
         # 重新投递前解除中断标记，否则音箱会被自己上一次的"断流"挡住
         self.controller.release(item.url)
         ok = await self.controller.play_url(item.url)
+        if seq != self._seq or item is not self.cur_item:
+            return False
         if not ok:
+            self.state = "idle"
             return False
 
+        self.play_id += 1
         self.state = "playing"
         self.started_at = time.time()
         self._deliver_at = self.started_at
         self._user_paused = False
         self._paused_pos = 0.0
-        self._schedule_next()
+        if not item.live:
+            self._schedule_next()
         log.info(f"[{self.speaker.name}] 播放: {item.name} ({item.duration}s)")
         return True
 
@@ -175,6 +187,10 @@ class Player:
         切回"顺序播放"就没得还原了。
         """
         self._cancel_timer()
+        if self.cur_item and self.cur_item.live:
+            if self.cur_item in items:
+                return False
+            self._detach_live()
         self.queue = list(items)
         if remember:
             self._order = list(items)
@@ -184,23 +200,26 @@ class Player:
             self.cur_item = None
             return
         self.cur_item = self.queue[self.index]
-        await self._play_current()
+        return await self._play_current()
 
     async def play_songs(self, songs, start: int = 0, shuffle: bool | None = None):
         """用一批歌替换队列并开始播放
 
         `shuffle` 决定这一次怎么放：True 随机、False 顺序、None 沿用当前模式
-        （界面下拉选的模式照旧生效）。语音点歌总是明确传 True/False——说了
-        "随机播放"就随机，没说就顺序，不会因为上一次切过随机而继续随机。
+        （界面下拉选的模式照旧生效）。
         """
         if shuffle is not None:
             self.mode = PLAY_MODE_SHUFFLE if shuffle else PLAY_MODE_NORMAL
         items = [QueueItem(name=s.name, song=s) for s in songs]
         # 先记下列表原始顺序（供切回顺序播放时还原），再按模式决定是否整表打乱
+        if self.end_dlna:
+            await self.end_dlna()
+        if self.cur_item and self.cur_item.live:
+            self._detach_live()
         self._order = list(items)
         if self.mode == PLAY_MODE_SHUFFLE:
             random.shuffle(items)
-        await self.play_items(items, start, remember=False)
+        return await self.play_items(items, start, remember=False)
 
     async def enqueue(self, item: QueueItem):
         self.queue.append(item)
@@ -208,7 +227,22 @@ class Player:
         if self._order:
             self._order.append(item)
 
+    def _detach_live(self):
+        """直播没有可重播的地址，释放后只允许新会话重新投递。"""
+        item = self.cur_item
+        self._seq += 1
+        self.queue = []
+        self._order = []
+        self.index = -1
+        self.cur_item = None
+        self.state = "idle"
+        self.started_at = self._paused_pos = 0.0
+        if item.on_finished:
+            item.on_finished()
+
     async def next(self, auto: bool = False):
+        if self.cur_item and self.cur_item.live:
+            return
         if not self.queue:
             return
         self._cancel_timer()
@@ -272,6 +306,8 @@ class Player:
         # 却什么都没有，而且下次"下一首"会从第二首开始）
 
     async def prev(self):
+        if self.cur_item and self.cur_item.live:
+            return
         if not self.queue:
             return
         self._cancel_timer()
@@ -297,6 +333,8 @@ class Player:
         return url
 
     async def pause(self):
+        if self.cur_item and self.cur_item.live:
+            return await self.stop()
         if self.end_dlna and await self.end_dlna():
             return
         if self.state != "playing":
@@ -305,7 +343,7 @@ class Player:
         self._seq += 1
         # 记下暂停位置供界面显示。走 HA 时不断流（流留着才能续播），
         # 只有 HA 指令确认没生效，Controller 才会掐流兜底。
-        self._paused_pos = float(self.elapsed())
+        self._paused_pos = self.position()
         self._user_paused = True
         self._pause_at = time.time()
         await self.controller.pause(self._current_url())
@@ -314,6 +352,8 @@ class Player:
         log.info(f"[{self.speaker.name}] 暂停于 {int(self._paused_pos)}s")
 
     async def resume(self):
+        if self.cur_item and self.cur_item.live:
+            return
         # 被外部（语音/其他设备）停止时 state 是 idle，此时也允许"继续"，
         # 否则按钮点了毫无反应
         if self.state == "idle" and self.cur_item:
@@ -348,6 +388,11 @@ class Player:
         return self.cur_item.url if self.cur_item else ""
 
     async def stop(self):
+        if self.cur_item and self.cur_item.live:
+            url = self.cur_item.url
+            self._detach_live()
+            await self.controller.stop(url)
+            return
         if self.end_dlna and await self.end_dlna():
             return
         self._cancel_timer()
@@ -406,12 +451,14 @@ class Player:
                 self._restore_order()
         self.mode = mode
 
-    def elapsed(self) -> int:
+    def position(self) -> float:
+        """相对最近一次成功投递的秒数，保留小数供浏览器同步。"""
         if self.state == "playing" and self.started_at:
-            return int(time.time() - self.started_at)
-        if self.state == "paused":
-            return int(self._paused_pos)
-        return 0
+            return max(0.0, time.time() - self.started_at)
+        return self._paused_pos if self.state == "paused" else 0.0
+
+    def elapsed(self) -> int:
+        return int(self.position())
 
     def status(self) -> dict:
         return {
@@ -425,6 +472,7 @@ class Player:
             "total": len(self.queue),
             "current": self.cur_item.to_dict() if self.cur_item else None,
             "elapsed": self.elapsed(),
+            "position": round(self.position(), 3),
             "play_id": self.play_id,
             "is_local": self.is_local,
             "queue": [i.to_dict() for i in self.queue[:50]],
@@ -460,16 +508,25 @@ class Player:
         try:
             while True:
                 await asyncio.sleep(self._poll_interval())
-                if self.state == "idle" or self.cur_item is None:
+                if self.state not in ("playing", "paused") or self.cur_item is None:
                     continue
                 # 刚投递完音箱可能还没真正开播，宽限期内不判停
                 if time.time() - self._deliver_at < 10:
                     continue
                 try:
+                    item = self.cur_item
+                    seq = self._seq
                     st = await self.controller.get_status()
+                    if self.cur_item is not item or self._seq != seq:
+                        continue
                 except Exception:
                     continue
                 status = st.get("status", MI_STATUS_STOPPED)
+
+                if item.live:
+                    if status in (MI_STATUS_STOPPED, MI_STATUS_PAUSED) and self.controller.status_trusted:
+                        self._detach_live()
+                    continue
 
                 if status == MI_STATUS_STOPPED and self.state == "playing":
                     if not self.controller.status_trusted:

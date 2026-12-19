@@ -1,0 +1,137 @@
+import time
+
+from fastapi import APIRouter, HTTPException, Request
+from api.deps import Runtime
+
+router = APIRouter()
+
+
+# ==================== 播放控制 ====================
+@router.post("/api/player/{did}/play")
+async def api_play(state: Runtime, did: str, request: Request):
+    """body: {keyword? | song? | folder? | artist? | playlist? | favorites? | index? | shuffle?}
+
+    song 可以是相对路径（界面按列表点播）或歌名（沿用旧的调用方式）。
+    shuffle 为 true/false 表示这次点播明确要随机/顺序；不给则沿用当前模式
+    """
+    body = await request.json()
+    player = state.player(did)
+    lib = state.library
+
+    # 跳转到队列指定位置
+    if "index" in body and body["index"] is not None:
+        idx = int(body["index"])
+        if 0 <= idx < len(player.queue):
+            # remember=False：items 就是当前队列本身，别用打乱后的顺序覆盖原始顺序
+            if not await player.play_items(player.queue, idx, remember=False):
+                raise HTTPException(status_code=409, detail="当前曲目无法重播")
+            return {"ok": True, "index": idx}
+        raise HTTPException(status_code=400, detail="索引越界")
+
+    if body.get("favorites"):
+        songs = lib.favorite_songs()
+    elif body.get("playlist"):
+        songs = lib.by_playlist(body["playlist"])
+    elif body.get("folder"):
+        songs = lib.by_folder(body["folder"])
+    elif body.get("artist"):
+        songs = lib.by_artist(body["artist"])
+    elif body.get("song"):
+        one = lib.resolve(body["song"])
+        songs = [one] if one else []
+    elif body.get("keyword"):
+        songs = lib.search(body["keyword"], limit=30)
+    else:
+        songs = lib.all()
+
+    if not songs:
+        raise HTTPException(status_code=404, detail="没有匹配的歌曲")
+    shuffle = body.get("shuffle")
+    if not await player.play_songs(songs, shuffle=None if shuffle is None else bool(shuffle)):
+        raise HTTPException(status_code=502, detail="播放投递失败，请检查设备连接")
+    return {"ok": True, "count": len(songs), "mode": player.mode}
+
+
+@router.post("/api/player/{did}/control")
+async def api_control(state: Runtime, did: str, request: Request):
+    body = await request.json()
+    action = body.get("action", "")
+    player = state.player(did)
+    if action == "next":
+        await player.next()
+    elif action == "prev":
+        await player.prev()
+    elif action == "pause":
+        await player.pause()
+    elif action == "resume":
+        await player.resume()
+    elif action == "stop":
+        await player.stop()
+    else:
+        raise HTTPException(status_code=400, detail=f"未知动作 {action}")
+    return {"ok": True}
+
+
+@router.post("/api/player/{did}/volume")
+async def api_volume(state: Runtime, did: str, request: Request):
+    body = await request.json()
+    await state.player(did).set_volume(int(body.get("volume", 50)))
+    return {"ok": True}
+
+
+@router.post("/api/player/{did}/mode")
+async def api_mode(state: Runtime, did: str, request: Request):
+    body = await request.json()
+    state.player(did).set_mode(body.get("mode", "NORMAL"))
+    return {"ok": True}
+
+
+@router.post("/api/player/{did}/sync")
+async def api_player_sync(state: Runtime, did: str, request: Request):
+    """本机播放回报播放事件
+
+    本机播放的声音来自浏览器，服务端无从知道一首什么时候放完，只能由
+    浏览器在 `ended` 时回传一次，服务端据此推进队列（切下一首 / 循环）。
+    """
+    body = await request.json()
+    player = state.player(did)
+    if not getattr(player, "is_local", False):
+        raise HTTPException(status_code=400, detail="只有本机播放需要回报事件")
+
+    event = (body.get("event") or "").strip()
+    if event == "ended":
+        if body.get("play_id", player.play_id) != player.play_id:
+            return {"ok": True, "advanced": False}
+        moved = await player.notify_ended()
+        return {"ok": True, "advanced": moved}
+    if event in ("playing", "paused", "stopped"):
+        # 多标签页/外部操作时的状态对齐，不作为切歌依据
+        if event == "playing" and player.state != "playing" and player.cur_item:
+            player.state = "playing"
+            if not player.started_at:
+                player.started_at = time.time()
+        elif event == "paused" and player.state == "playing":
+            player._paused_pos = float(player.elapsed())
+            player.state = "paused"
+            player.started_at = 0.0
+        return {"ok": True}
+    raise HTTPException(status_code=400, detail=f"未知事件 {event}")
+
+
+@router.get("/api/player/{did}/status")
+async def api_player_status(state: Runtime, did: str):
+    return state.player(did).status()
+
+
+@router.get("/api/player/{did}/mirror")
+async def api_mirror(state: Runtime, did: str, play_id: int):
+    """双端使用同一台音箱的队列。本机只读，且只在选中双端时准备转码。"""
+    player = state.player(did)
+    item = player.cur_item
+    if (player.is_local or not item or not item.song or player.play_id != play_id
+            or player.state not in ("playing", "paused")):
+        raise HTTPException(status_code=409, detail="没有可同步的音乐库曲目")
+    url = await state.media.browser_url(item.song)
+    if player.cur_item is not item or player.play_id != play_id:
+        raise HTTPException(status_code=409, detail="已切歌，请刷新")
+    return {"url": url, "play_id": play_id}

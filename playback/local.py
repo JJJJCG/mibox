@@ -3,17 +3,10 @@
 与真实音箱并列的一种"输出设备"：队列、播放模式、歌单这些都完全复用
 `Player`，区别只有两点：
 
-1. **不往音箱投递 URL**，只把站内相对地址 `/music/xxx` 交给打开页面的
+1. **不往音箱投递 URL**，只把站内相对地址 `/browser/music/xxx` 交给打开页面的
    浏览器，声音从"打开这个页面的设备"出来；
 2. **不排自动切歌定时器**，等浏览器播完回报 `ended` 再推进队列。这样
    暂停、拖动进度、网络卡顿都不会让服务端提前切下一首。
-
-于是同一套服务同时支撑两种用法：
-
-- 对小爱说"播放周杰伦" —— 语音链路只认真实音箱，走小米 API 投递；
-- 在浏览器里点播 —— 默认选中本机播放，声音从当前设备出来。
-
-这才是"音乐服务器"该有的样子：语音入口和浏览器入口各走各的通道。
 
 **按会话隔离。** 每个浏览器会话（`local:<会话号>`）有独立的一份队列与播放
 状态，一台设备暂停/切歌不会影响另一台。会话由 `AppState.local_sessions`
@@ -23,14 +16,12 @@
 from __future__ import annotations
 
 import logging
-import os
 import time
-from urllib.parse import quote
 
-from .config import Config, Speaker
-from .const import LOCAL_DID, LOCAL_NAME
-from .media import MediaService
-from .player import Player
+from core.config import Config, Speaker
+from core.const import LOCAL_DID, LOCAL_NAME
+from core.media import MediaService
+from core.player import Player
 
 log = logging.getLogger("mibox")
 
@@ -141,20 +132,9 @@ class LocalPlayer(Player):
             return
         if not item.duration:
             item.duration = song.duration or self.media.get_duration(song.path)
-        item.url = await self._browser_url(song)
+        item.url = await self.media.browser_url(song)
         if not item.duration:
             item.duration = 180  # 兜底：拿不到时长也能进队列
-
-    async def _browser_url(self, song) -> str:
-        rel = getattr(song, "rel", "") or ""
-        if not rel:
-            return ""
-        if not self.media.browser_playable(song.path):
-            # ape/wma 之类浏览器解不了，复用转码缓存
-            cache = await self.media.ensure_browser_playable(song.path)
-            if cache:
-                return "/cache/" + quote(os.path.basename(cache))
-        return "/music/" + quote(rel)
 
     # ---------------- 切歌由浏览器驱动 ----------------
     def _schedule_next(self, wait: float | None = None):
@@ -178,7 +158,3 @@ class LocalPlayer(Player):
         self._seq += 1
         await self.next(auto=True)
         return True
-
-    async def _play_current(self) -> bool:
-        self.play_id += 1
-        return await super()._play_current()

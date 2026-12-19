@@ -125,6 +125,10 @@ class Config:
 
     # 模块开关
     enable_dlna: bool = True
+    enable_airplay: bool = False
+    airplay_name: str = "MiBox"
+    airplay_port: int = 5000
+    airplay_did: str = ""
     enable_ha: bool = False
 
     # Home Assistant
@@ -171,6 +175,10 @@ class Config:
         self.pull_ask_sec = max(0.5, _env_float("PULL_ASK_SEC", self.pull_ask_sec))
         self.enable_voice = _env_bool("ENABLE_VOICE", self.enable_voice)
         self.enable_dlna = _env_bool("ENABLE_DLNA", self.enable_dlna)
+        self.enable_airplay = _env_bool("ENABLE_AIRPLAY", self.enable_airplay)
+        self.airplay_name = _env("AIRPLAY_NAME", self.airplay_name)
+        self.airplay_port = _env_int("AIRPLAY_PORT", self.airplay_port)
+        self.airplay_did = _env("AIRPLAY_DID", self.airplay_did)
         self.enable_ha = _env_bool("ENABLE_HA", self.enable_ha)
         if not self.ha_url:
             self.ha_url = _env("HA_URL", "")

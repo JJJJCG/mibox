@@ -1,13 +1,5 @@
 """音乐库：扫描、文件夹/歌手归类、歌单、模糊匹配、收藏
 
-三种归类互不干扰，各自对应界面上的一个标签、也各有一条语音指令：
-
-| 归类 | 来源 | 语音 |
-|---|---|---|
-| 文件夹 | 音乐目录下的子目录（层级）| 播放文件夹XX |
-| 歌手 | 音频标签里的 artist，无标签时按"歌手 - 歌名"猜 | 播放歌手XX |
-| 歌单 | 用户自定义（本文件维护）| 播放歌单XX |
-
 持久化文件都在 conf/ 下：library.json（扫描缓存）、playlists.json（歌单）、
 favorites.json（收藏）。重启时只对新文件或内容有变动的文件重新读取元数据。
 """
@@ -22,32 +14,19 @@ import re
 from dataclasses import dataclass
 from typing import Optional
 
-from .config import Config
-from .const import MUSIC_EXTENSIONS
+from core.config import Config
+from core.const import MUSIC_EXTENSIONS
 
 log = logging.getLogger("mibox")
 
 # 没有歌手标签时的归类名（聚合与匹配都用它）
 UNKNOWN_ARTIST = "未知歌手"
-# "全部" 这类通配名，语音里说"播放文件夹全部"就播整个曲库
+# "全部" 这类通配名表示整个曲库
 ALL_NAMES = ("全部", "所有", "all", "")
 
 # 从文件名猜歌手的辅助正则："01. 周杰伦 - 晴天" -> 周杰伦
 _LEADING_TRACK = re.compile(r"^\s*\d{1,3}\s*[.\-_、)）]\s*")
 _NAME_SPLIT = re.compile(r"\s*[-—–－]\s*")
-
-# 口播里常见的冗余后缀，"周杰伦的歌" -> "周杰伦"
-_NOISE_SUFFIX = ("的歌曲", "的音乐", "的歌名", "的歌", "歌曲", "歌名")
-
-
-def _strip_noise(kw: str) -> str:
-    out = (kw or "").strip()
-    for suf in _NOISE_SUFFIX:
-        if out.endswith(suf) and len(out) > len(suf):
-            out = out[: -len(suf)].strip()
-            break
-    return out
-
 
 def guess_artist(stem: str) -> str:
     """无标签时从文件名猜歌手：形如 "歌手 - 歌名" 才认，否则返回空
@@ -230,7 +209,7 @@ class MusicLibrary:
         return self.songs
 
     def resolve(self, key: str) -> Optional[Song]:
-        """按相对路径或显示名找一首歌（界面传 rel，语音传歌名）"""
+        """按相对路径或显示名找一首歌"""
         if not key:
             return None
         return self._rel_index.get(key) or self._name_index.get(key)
@@ -429,24 +408,20 @@ class MusicLibrary:
         return self.by_folder(key)
 
     # ---------------- 搜索 ----------------
-    def search(self, keyword: str, limit: int = 5) -> list[Song]:
-        """先精确包含（歌名/歌手），再模糊匹配歌名
-
-        说话常有冗余后缀（"播放周杰伦的歌"），先把 的/歌 这类尾巴削掉再试一轮，
-        免得整句拿去比对谁都对不上。
-        """
-        candidates = [k for k in (keyword.strip(), _strip_noise(keyword)) if k]
-        if not candidates:
+    def search(self, keyword: str, limit: int | None = None) -> list[Song]:
+        """按歌名或歌手过滤。完整结果用于分页，显式指定 limit 时才截断。"""
+        key = keyword.strip().casefold()
+        if not key:
             return []
-        for kw in candidates:
-            exact = [s for s in self.songs if kw in s.name or kw in self._artist_of(s)]
-            if exact:
-                return exact[:limit]
-        names = list(self._name_index.keys())
-        close = difflib.get_close_matches(
-            candidates[-1], names, n=limit, cutoff=self.config.fuzzy_match_cutoff
-        )
-        return [self._name_index[n] for n in close]
+        matches = [s for s in self.songs
+                   if key in s.name.casefold() or key in self._artist_of(s).casefold()]
+        if not matches:
+            names = difflib.get_close_matches(
+                keyword.strip(), self._name_index, n=limit or 20,
+                cutoff=self.config.fuzzy_match_cutoff,
+            )
+            matches = [self._name_index[n] for n in names]
+        return matches[:limit]
 
     # ---------------- 收藏 ----------------
     def _load_favorites(self):

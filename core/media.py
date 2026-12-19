@@ -91,6 +91,14 @@ class MediaService:
             return ""
         return await self._transcode(abs_path) or ""
 
+    async def browser_url(self, song) -> str:
+        """浏览器直连同源地址，避免音箱断流影响本机与其他标签页。"""
+        if not self.browser_playable(song.path):
+            cache = await self.ensure_browser_playable(song.path)
+            if cache:
+                return "/browser/cache/" + quote(os.path.basename(cache))
+        return "/browser/music/" + quote(song.rel)
+
     # ---------------- 元数据 ----------------
     def get_meta(self, abs_path: str) -> dict:
         """一次读时长 + 歌手/专辑，返回 {"duration","artist","album"}
@@ -179,10 +187,10 @@ class MediaService:
         if os.path.exists(out) and os.path.getsize(out) > 0:
             return out
 
-        tmp = out + ".part"
+        tmp = out + "." + uuid.uuid4().hex + ".part"
         cmd = [
             "ffmpeg", "-y", "-loglevel", "error", "-i", abs_path,
-            "-vn", "-codec:a", "libmp3lame", "-b:a", "192k", tmp,
+            "-vn", "-codec:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", tmp,
         ]
         try:
             proc = await asyncio.create_subprocess_exec(
