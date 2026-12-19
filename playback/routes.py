@@ -74,9 +74,16 @@ async def api_control(state: Runtime, did: str, request: Request):
 
 @router.post("/api/player/{did}/volume")
 async def api_volume(state: Runtime, did: str, request: Request):
+    player = state.player(did)
+    if player.is_local:
+        raise HTTPException(status_code=400, detail="本机音量由系统控制")
     body = await request.json()
-    await state.player(did).set_volume(int(body.get("volume", 50)))
-    return {"ok": True}
+    volume = body.get("volume")
+    if type(volume) is not int or not 0 <= volume <= 100:
+        raise HTTPException(status_code=400, detail="音箱音量应为 0 到 100 的整数")
+    if not await player.set_volume(volume):
+        raise HTTPException(status_code=502, detail="音箱音量设置失败")
+    return {"ok": True, "volume": player.volume}
 
 
 @router.post("/api/player/{did}/mode")

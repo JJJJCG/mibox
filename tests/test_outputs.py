@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi import HTTPException
 
@@ -18,7 +18,7 @@ from core.player import Player, QueueItem
 from library.catalog import MusicLibrary, Song
 from library.routes import api_library
 from playback.local import LocalController, LocalPlayer
-from playback.routes import api_mirror, api_player_sync
+from playback.routes import api_mirror, api_player_sync, api_volume
 from voice.dispatcher import CommandDispatcher
 
 
@@ -37,6 +37,47 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.state = SimpleNamespace(player=lambda did: self.p, media=self.media)
         self.receiver = AirPlayReceiver(self.cfg, {"test": self.p})
         self.addAsyncCleanup(self.receiver.stop)
+
+    def test_default_volume_migration(self):
+        with patch.dict("os.environ", {"MIBOX_CONF_PATH": self.cfg.conf_path}):
+            path = Path(self.cfg.config_file)
+            self.assertEqual(Config.load().default_volume, 20)
+            path.write_text('{"default_volume": 38}')
+            self.assertEqual(Config.load().default_volume, 20)
+            path.write_text('{"default_volume": 16}')
+            self.assertEqual(Config.load().default_volume, 16)
+            self.cfg.default_volume = 38
+            self.cfg.save()
+            self.assertEqual(Config.load().default_volume, 38)
+
+    async def test_speaker_volume_initialized_once_and_manual_changes_win(self):
+        controller = self.p.controller
+        controller.set_volume = AsyncMock(return_value=True)
+        await self.p.play_songs(self.songs)
+        controller.set_volume.assert_awaited_once_with(20)
+        await self.p.next()
+        controller.set_volume.assert_awaited_once()
+        await self.p.set_volume(0)
+        await self.p.prev()
+        self.assertEqual(self.p.volume, 0)
+        self.assertEqual(controller.set_volume.await_count, 2)
+        controller.set_volume.assert_awaited_with(0)
+
+    async def test_preselected_volume_and_local_isolation(self):
+        self.p.controller.set_volume = AsyncMock(return_value=True)
+        await self.p.set_volume(13)
+        await self.p.play_songs(self.songs)
+        self.p.controller.set_volume.assert_awaited_once_with(13)
+        local = LocalPlayer(self.cfg, self.media)
+        self.addAsyncCleanup(local.close)
+        local.controller.set_volume = AsyncMock()
+        await local.play_songs(self.songs)
+        request = Mock(json=AsyncMock(return_value={"volume": 29}))
+        with self.assertRaises(HTTPException) as error:
+            await api_volume(SimpleNamespace(player=lambda did: local), "local", request)
+        self.assertEqual(error.exception.status_code, 400)
+        local.controller.set_volume.assert_not_awaited()
+        self.assertIsNone(local.status()["volume"])
 
     async def test_voice_retains_ai_without_music_commands(self):
         bridge = SimpleNamespace(handle=AsyncMock())

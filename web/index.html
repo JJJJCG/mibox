@@ -17,19 +17,42 @@
   <a class="adminlink" href="/admin">后台</a>
 </header>
 
-<main>
-  <div class="tabs" id="mainTabs">
-    <button class="active" data-tab="play">播放</button>
-    <button data-tab="library">音乐库</button>
-  </div>
-
+<main class="music-layout">
   <!-- 播放 -->
-  <section class="panel active" id="tab-play">
+  <section id="tab-play" aria-label="播放">
     <div class="card">
       <h2>正在播放</h2>
       <label for="selDevice">播放设备</label>
-      <select id="selDevice" style="max-width:280px"></select>
+      <select id="selDevice"></select>
       <div class="localnote" id="localNote"></div>
+      <div class="now" style="margin-top:12px">
+        <div>
+          <div class="title" id="nowTitle">—</div>
+          <div class="hint" id="nowMeta"></div>
+        </div>
+      </div>
+      <div class="prog" id="nowProg" style="display:none"><i></i></div>
+      <div class="controls transport">
+        <button class="ghost" onclick="ctl('prev')">上一首</button>
+        <button class="primary" onclick="ctl('pause')">暂停</button>
+        <button class="primary" onclick="ctl('resume')">继续</button>
+        <button class="ghost" onclick="ctl('next')">下一首</button>
+        <button class="ghost" onclick="ctl('stop')">停止</button>
+      </div>
+      <div id="speakerVolume" hidden>
+        <label for="vol">音箱音量</label>
+        <input type="range" id="vol" min="0" max="100" value="20" disabled>
+        <output class="mono" id="volVal" for="vol">20</output>
+      </div>
+      <div class="controls mode-row">
+        <label for="selMode">播放模式</label>
+        <select id="selMode" onchange="setMode(this.value)">
+          <option value="NORMAL">顺序播放 · 放完即停</option>
+          <option value="REPEAT_ONE">单曲循环 · 这首重放</option>
+          <option value="REPEAT_ALL">全部循环 · 放完重头</option>
+          <option value="SHUFFLE">随机播放 · 打乱后放完即停</option>
+        </select>
+      </div>
       <div id="syncPanel" hidden>
         <div class="controls offset">
           <label for="offset">本机时间偏移</label>
@@ -41,57 +64,27 @@
           <input type="range" id="offset" min="-10" max="10" step="0.1" value="0">
           <button class="ghost" id="advance">提前 0.1 秒</button>
         </div>
-        <div class="hint">本机先响就点「延后」，音箱先响就点「提前」。此浏览器会按设备记住偏移。</div>
-      </div>
-      <div class="now" style="margin-top:12px">
-        <div>
-          <div class="title" id="nowTitle">—</div>
-          <div class="hint" id="nowMeta"></div>
-        </div>
-      </div>
-      <div class="prog" id="nowProg" style="display:none"><i></i></div>
-      <div class="controls">
-        <button class="ghost" onclick="ctl('prev')">上一首</button>
-        <button class="primary" onclick="ctl('pause')">暂停</button>
-        <button class="primary" onclick="ctl('resume')">继续</button>
-        <button class="ghost" onclick="ctl('next')">下一首</button>
-        <button class="ghost" onclick="ctl('stop')">停止</button>
-      </div>
-      <div class="controls">
-        <span class="hint">音量</span>
-        <input type="range" id="vol" min="0" max="100" oninput="setVol(this.value)">
-        <span class="mono" id="volVal">38</span>
-      </div>
-      <div class="controls">
-        <span class="hint">模式</span>
-        <select id="selMode" style="max-width:210px" onchange="setMode(this.value)">
-          <option value="NORMAL">顺序播放 · 放完即停</option>
-          <option value="REPEAT_ONE">单曲循环 · 这首重放</option>
-          <option value="REPEAT_ALL">全部循环 · 放完重头</option>
-          <option value="SHUFFLE">随机播放 · 打乱后放完即停</option>
-        </select>
-        <span class="hint">顺序与随机都是「列表放完就停」，只有全部循环会回头接着放。</span>
+        <div class="hint">本机先响就点「延后」，音箱先响就点「提前」。偏移按设备保存。</div>
       </div>
     </div>
     <div class="card">
-      <h2>队列</h2>
-      <div id="queue" class="empty">暂无</div>
+      <h2>播放队列 <span class="hint" id="queueCount"></span></h2>
+      <div id="queue" class="empty">暂无歌曲</div>
     </div>
   </section>
 
   <!-- 音乐库 -->
-  <section class="panel" id="tab-library">
+  <section id="tab-library" aria-label="音乐库">
     <div class="card">
-      <h2>搜索音乐库</h2>
+      <div class="library-heading">
+        <h2>音乐库</h2>
+        <button class="ghost mini" onclick="rescan()">重新扫描</button>
+      </div>
       <form id="searchForm" class="searchbar">
         <input type="text" id="kw" aria-label="歌名或歌手" placeholder="输入歌名或歌手">
         <button type="submit" class="primary">搜索</button>
         <button type="button" class="ghost" id="clearSearch" hidden>清除</button>
       </form>
-      <div class="controls">
-        <button class="ghost" onclick="rescan()">重新扫描音乐库</button>
-        <span class="hint">文件夹＝音乐目录下的子目录；歌手取自音频标签；歌单可自己攒</span>
-      </div>
     </div>
 
     <div class="card">

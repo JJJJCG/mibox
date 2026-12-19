@@ -2,19 +2,6 @@ const S = {players:[], dual:false, curDid:null, cur:null, metaBase:'',
          lastLibCount:null, playlistCounts:{}};
 const DID_KEY = 'mibox.did';   // 记住上次选的输出设备（本机播放存成 'local'）
 
-
-
-document.querySelectorAll('#mainTabs button').forEach(b=>{
-  b.onclick = () => {
-    document.querySelectorAll('#mainTabs button').forEach(x=>x.classList.remove('active'));
-    document.querySelectorAll('.panel').forEach(x=>x.classList.remove('active'));
-    b.classList.add('active');
-    document.getElementById('tab-'+b.dataset.tab).classList.add('active');
-    const t = b.dataset.tab;
-    if(t === 'library') loadLibrary().catch(e=>toast(e.message,true));
-  };
-});
-
 async function refresh(){
   const id = ++refreshId;
   const sent = performance.now();
@@ -33,9 +20,9 @@ async function refresh(){
     document.getElementById('badgeHost').textContent = st.hostname+':'+st.web_port;
     if(st.error){ setBadge('badgeReady', st.error.slice(0,30), 'warn'); }
 
-    // 服务端曲库数量变化（扫描完成/重新初始化）时，自动刷新音乐库列表
-    if(S.lastLibCount !== null && st.library_count !== S.lastLibCount){
-      loadLibrary().catch(()=>{});
+    // 首次打开两栏时直接加载音乐库，后续仅在扫描改变曲目数时刷新。
+    if(st.library_count !== S.lastLibCount){
+      loadLibrary().catch(e=>toast('音乐库读取失败 · '+e.message,true));
     }
     S.lastLibCount = st.library_count;
 
@@ -74,6 +61,7 @@ function setBadge(id, text, cls){
 }
 
 function renderPlayer(p, sampledAt){
+  renderVolume(p);
   if(!p){
     document.getElementById('nowTitle').textContent = '—';
     document.getElementById('nowMeta').textContent = '';
@@ -84,23 +72,23 @@ function renderPlayer(p, sampledAt){
   // 队列还在但已经没有在播的曲目 = 顺序/随机模式把列表放完了
   const done = !p.current && p.total > 0;
   document.getElementById('nowTitle').textContent = p.current
-    ? p.current.name : (done ? '列表已播放完毕' : '—');
+    ? p.current.name : (done ? '播放已停止' : '还没有播放歌曲');
   const src = S.dual && p.current?.rel ? '本机 + '+p.name : p.is_local ? '本机浏览器'
     : (p.status_source === 'home_assistant'
         ? `HA ${(p.ha_entity||'').replace('media_player.','')}`
         : '小米 API');
-  S.metaBase = done
-    ? `共 ${p.total} 首，已放完 · 想一直放就把模式改成「全部循环」`
-    : `状态 ${p.state} · ${p.index+1}/${p.total} · 出声：${src}`;
+  const stateLabel = {idle:'已停止', loading:'加载中', playing:'播放中', paused:'已暂停'};
+  S.metaBase = p.current
+    ? `${stateLabel[p.state] || p.state} · ${p.index+1}/${p.total} · ${src}`
+    : (done ? '可从队列选择歌曲继续播放' : '从音乐库选择一首歌开始播放');
   document.getElementById('nowMeta').textContent = S.metaBase;
   document.getElementById('localNote').textContent = p.is_local
-    ? '声音从当前浏览器播放，队列按标签页独立保存。'
+    ? '本机音量请用系统音量键调节。'
     : S.dual ? (p.current && !p.current.rel
       ? '双端播放仅适用于音乐库曲目，当前投放只在音箱播放。'
-      : '音箱管理播放队列，本机跟随同一首歌。可按听感微调本机时间。') : '';
-  document.getElementById('vol').value = p.volume;
-  document.getElementById('volVal').textContent = p.volume;
+      : '本机跟随音箱播放。本机音量请用系统音量键调节。') : '';
   document.getElementById('selMode').value = p.mode;
+  document.getElementById('queueCount').textContent = p.total ? p.total+' 首' : '';
   const q = document.getElementById('queue');
   const signature = JSON.stringify(p.queue);
   if(signature!==q.dataset.signature){
@@ -109,7 +97,10 @@ function renderPlayer(p, sampledAt){
     ? '<table>' + p.queue.map((s,i)=>
         `<tr class="clickable" onclick="jump(${i})"><td>${i+1}</td><td>${esc(s.name)}</td><td>${fmt(s.duration)}</td></tr>`
       ).join('') + '</table>'
-    : '<div class="empty">暂无</div>';
+    : '暂无歌曲';
+  }
+  for(const row of q.querySelectorAll('tr')){
+    row.classList.toggle('current', !!p.current && row.rowIndex===p.index);
   }
   syncLocalAudio(p, sampledAt);
   renderMini(p);
@@ -137,11 +128,38 @@ async function ctl(a){
   catch(e){ toast(e.message, true); }
   await refresh();
 }
-async function setVol(v){
-  document.getElementById('volVal').textContent = v;
-  if(S.cur?.is_local || S.dual) localAudio.volume = Math.max(0, Math.min(1, v/100));
-  await post(`/api/player/${S.curDid}/volume`,{volume:+v});
+// 音量属于音箱，拖动时只预览数值，松手后向选中的音箱发送一次。
+const volumeSlider = document.getElementById('vol');
+const volumeLabel = document.getElementById('volVal');
+let editingVolume = null;
+function renderVolume(p){
+  const enabled = !!p && !p.is_local;
+  document.getElementById('speakerVolume').hidden = !enabled;
+  volumeSlider.disabled = !enabled;
+  if(editingVolume?.did!==p?.did) editingVolume = null;
+  if(enabled && !editingVolume){
+    volumeSlider.value = p.volume;
+    volumeLabel.textContent = p.volume;
+  }
 }
+volumeSlider.oninput = ()=>{
+  if(!S.cur || S.cur.is_local) return;
+  editingVolume = {did:S.curDid};
+  volumeLabel.textContent = volumeSlider.value;
+};
+volumeSlider.onchange = async ()=>{
+  if(!S.cur || S.cur.is_local) return;
+  const change = editingVolume = {did:S.curDid};
+  try{
+    await post(`/api/player/${change.did}/volume`,{volume:volumeSlider.valueAsNumber});
+  }catch(e){ toast('音箱音量设置失败',true); }
+  finally{
+    if(editingVolume===change){
+      editingVolume = null;
+      await refresh();
+    }
+  }
+};
 async function setMode(m){
   // 切到随机后端会立即打乱队列，刷新一下让重排后的顺序即时可见
   await post(`/api/player/${S.curDid}/mode`,{mode:m});

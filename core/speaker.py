@@ -23,7 +23,7 @@ import logging
 from ha.media import HA_STATE_PAUSED, HA_STATE_PLAYING, HASpeaker
 
 from .auth import AuthManager
-from .config import Speaker
+from .config import DEFAULT_VOLUME, Speaker
 from .const import DEFAULT_AUDIO_ID
 
 log = logging.getLogger("mibox")
@@ -39,7 +39,7 @@ class SpeakerController:
         self.media = media
         self.streams = streams
         self.ha = ha
-        self._last_volume = 50
+        self._last_volume = DEFAULT_VOLUME
         # 这条流是否被掐断过：断过就不可能"接着播"，只能重投
         self._stream_killed = False
 

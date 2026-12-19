@@ -80,7 +80,9 @@ class Player:
         self.state = "idle"          # idle | loading | playing | paused
         self.cur_item: Optional[QueueItem] = None
         self.started_at = 0.0
-        self.volume = config.default_volume
+        self.volume = None if self.is_local else max(0, min(100, int(config.default_volume)))
+        self._volume_initialized = False
+        self._volume_lock = asyncio.Lock()
 
         self._timer: Optional[asyncio.Task] = None
         self._seq = 0                 # 防止旧定时器误触发
@@ -138,6 +140,13 @@ class Player:
         if not item.url:
             self.state = "idle"
             return False
+
+        # 首次点播前才设置实际音箱音量。打开页面、切歌、接收外部投放不重置音量。
+        if item.song is not None and not self.is_local and not self._volume_initialized:
+            if not await self.set_volume(self.volume, initial=True):
+                log.warning("[%s] 初始音量设置失败，沿用音箱当前音量", self.speaker.name)
+            if seq != self._seq or item is not self.cur_item:
+                return False
 
         # 重新投递前解除中断标记，否则音箱会被自己上一次的"断流"挡住
         self.controller.release(item.url)
@@ -406,9 +415,18 @@ class Player:
         self._paused_pos = 0.0
         self._user_paused = False
 
-    async def set_volume(self, volume: int):
-        self.volume = max(0, min(100, volume))
-        await self.controller.set_volume(self.volume)
+    async def set_volume(self, volume: int, *, initial: bool = False) -> bool:
+        if self.is_local:
+            return False
+        async with self._volume_lock:
+            if initial and self._volume_initialized:
+                return True
+            target = max(0, min(100, volume))
+            if not await self.controller.set_volume(target):
+                return False
+            self.volume = target
+            self._volume_initialized = True
+            return True
 
     def _reshuffle_tail(self):
         """打乱"当前曲目之后"的部分，正在播的这首留在原位

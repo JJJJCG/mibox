@@ -47,7 +47,7 @@ def make_local_speaker(session_id: str = "") -> Speaker:
 class LocalController:
     """本机播放的控制层：真正的出声在浏览器，服务端这一层只记账
 
-    所有控制调用一律"成功"，这样 Player 的暂停/继续/停止/音量流程可以原样
+    所有控制调用一律"成功"，这样 Player 的暂停/继续/停止流程可以原样
     复用，不用在播放器里到处写 `if is_local`。
     """
 
@@ -101,7 +101,7 @@ class LocalController:
 class LocalPlayer(Player):
     """在当前设备上出声的播放器
 
-    每个浏览器会话一个实例：队列、当前曲目、播放状态、音量都各管各的，
+    每个浏览器会话一个实例：队列、当前曲目、播放状态各管各的，
     所以一台设备上的操作不会打断另一台。
     """
 

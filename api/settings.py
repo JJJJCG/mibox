@@ -142,6 +142,10 @@ async def api_get_config(state: Runtime):
 async def api_save_config(state: Runtime, request: Request):
     data = await request.json()
     cfg = state.config
+    if "default_volume" in data:
+        volume = data["default_volume"]
+        if type(volume) is not int or not 0 <= volume <= 100:
+            raise HTTPException(status_code=400, detail="默认音量应为 0 到 100 的整数")
     if "airplay_port" in data:
         port = data["airplay_port"]
         if type(port) is not int or not 1024 <= port <= 65535:

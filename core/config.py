@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 log = logging.getLogger("mibox")
 
 ENV_PREFIX = "MIBOX_"
+DEFAULT_VOLUME = 20
 
 
 def _env(name: str, default=None):
@@ -114,7 +115,7 @@ class Config:
     music_path: str = "/app/music"
 
     # 播放
-    default_volume: int = 38
+    default_volume: int = DEFAULT_VOLUME
     delay_sec: int = 0
     continue_play: bool = True
 
@@ -271,6 +272,7 @@ class Config:
         with self._save_lock:
             os.makedirs(self.conf_path, exist_ok=True)
             data = asdict(self)
+            data["config_version"] = 2
             data["speakers"] = {
                 did: asdict(sp) if isinstance(sp, Speaker) else sp
                 for did, sp in self.speakers.items()
@@ -296,6 +298,9 @@ class Config:
             log.warning(f"配置文件解析失败，使用默认配置: {e}")
             return cfg
         data.pop("conf_path", None)
+        # 旧版本保存配置时会把内置音量 38 一起写入。新版显式设为 38 时仍须保留。
+        if "config_version" not in data and data.get("default_volume") == 38:
+            data.pop("default_volume")
         valid = set(inspect.signature(cls.__init__).parameters)
         filtered = {k: v for k, v in data.items() if k in valid}
         cfg = cls(**filtered)

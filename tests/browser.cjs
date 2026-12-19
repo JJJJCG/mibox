@@ -5,18 +5,35 @@ const {chromium} = require('playwright-core');
 (async()=>{
   const browser = await chromium.launch({channel:'chrome', args:['--autoplay-policy=no-user-gesture-required']});
   try {
-    const page = await browser.newPage({viewport:{width:390,height:844}});
+    const page = await browser.newPage({viewport:{width:1280,height:844}});
     page.setDefaultTimeout(8000);
-    const errors = [], playRequests = [], syncRequests = [];
+    const errors = [], playRequests = [], syncRequests = [], volumeRequests = [];
     page.on('pageerror', e=>{ errors.push(e.message); console.error(e); });
     page.on('request', r=>{
       if(r.url().endsWith('/play')) playRequests.push(r.url());
       if(r.url().endsWith('/sync')) syncRequests.push(r.url());
+      if(r.url().endsWith('/volume')) volumeRequests.push([new URL(r.url()).pathname, r.postDataJSON().volume]);
     });
     await page.goto('http://127.0.0.1:18080/');
     await page.waitForFunction(()=>document.querySelector('#selDevice').options.length===3 &&
       document.querySelector('#badgeLib').textContent==='音乐 2');
-    await page.click('[data-tab="library"]');
+    await page.waitForFunction(()=>document.querySelectorAll('#songList tr').length===2);
+    for(const width of [1280,900,390]){
+      await page.setViewportSize({width,height:844});
+      const left = await page.locator('#tab-play').boundingBox();
+      const right = await page.locator('#tab-library').boundingBox();
+      assert(left && right);
+      if(width>=900){
+        assert(left.x+left.width<=right.x && Math.abs(left.y-right.y)<2);
+      }else{
+        assert(left.y+left.height<=right.y+1);
+      }
+      assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    }
+    assert(await page.isHidden('#speakerVolume'));
+    assert(await page.isDisabled('#vol'));
+    // 模拟浏览器已有独立音量。点歌、设备切换、调节音箱和轮询均不能覆盖它。
+    await page.evaluate(()=>{ document.querySelector('audio').volume=0.625; });
     for(const kind of ['folder','artist','playlist']){
       await page.click(`[data-lib="${kind}s"]`);
       const list = '#'+kind+'List';
@@ -50,9 +67,16 @@ const {chromium} = require('playwright-core');
     assert.match(playRequests[0],/local:.*\/play$/);
     await page.click('#clearSearch');
     await page.waitForFunction(()=>document.querySelectorAll('#songList tr').length===2);
-    await page.click('[data-tab="play"]');
+    assert.equal(await page.evaluate(()=>document.querySelector('audio').volume),0.625);
+    await page.setViewportSize({width:1280,height:844});
+    await page.selectOption('#selDevice','test');
+    assert(await page.isVisible('#speakerVolume'));
+    assert.equal(await page.inputValue('#vol'),'20');
+    assert.equal(await page.textContent('#volVal'),'20');
     await page.evaluate(()=>localStorage.setItem('mibox.offset.test','-0.25'));
     await page.selectOption('#selDevice','dual:test');
+    assert(await page.isVisible('#speakerVolume'));
+    assert.equal(await page.inputValue('#vol'),'20');
     assert.equal(await page.textContent('#offsetValue'),'-0.3 秒');
     assert.equal(await page.evaluate(()=>localStorage.getItem('mibox.offset.test')),'-0.3');
     await page.click('#offsetReset');
@@ -62,16 +86,20 @@ const {chromium} = require('playwright-core');
     assert.equal(await page.textContent('#offsetValue'),'0.0 秒');
     await page.click('#delay');
     assert.equal(await page.textContent('#offsetValue'),'-0.1 秒');
-    await page.click('[data-tab="library"]');
     await page.click('[data-lib="artists"]');
     await page.click('#artistList button:first-child');
     await page.waitForFunction(()=>document.querySelector('audio').currentTime>0.5 &&
       document.querySelector('#nowMeta').textContent.includes('1/2'));
     assert.equal(playRequests.length,2);
     assert.match(playRequests[1],/\/test\/play$/);
-    await page.click('[data-tab="play"]');
+    const volumeSet = page.waitForResponse(r=>r.url().endsWith('/test/volume'));
+    await page.press('#vol','ArrowRight');
+    assert.equal((await volumeSet).status(),200);
+    await page.waitForFunction(()=>S.cur.volume===21);
+    assert.deepEqual(volumeRequests,[['/api/player/test/volume',21]]);
+    assert.equal(await page.evaluate(()=>document.querySelector('audio').volume),0.625);
     await page.getByRole('button',{name:'暂停',exact:true}).click();
-    await page.waitForFunction(()=>document.querySelector('#nowMeta').textContent.includes('paused'));
+    await page.waitForFunction(()=>document.querySelector('#nowMeta').textContent.includes('已暂停'));
     const pos = await page.evaluate(()=>document.querySelector('audio').currentTime);
     await page.click('#advance');
     assert.equal(await page.textContent('#offsetValue'),'0.0 秒');
@@ -83,6 +111,8 @@ const {chromium} = require('playwright-core');
     assert.equal(syncRequests.length,0);
     await page.getByRole('button',{name:'下一首',exact:true}).first().click();
     await page.waitForFunction(()=>document.querySelector('#nowMeta').textContent.includes('2/2'));
+    assert.equal(await page.inputValue('#vol'),'21');
+    assert.equal(await page.evaluate(()=>document.querySelector('audio').volume),0.625);
     await page.click('#delay');
     await page.reload();
     await page.waitForFunction(()=>document.querySelector('#offsetValue').textContent==='-0.1 秒');
@@ -94,6 +124,6 @@ const {chromium} = require('playwright-core');
     await page.press('#pw','Enter');
     await page.waitForFunction(()=>document.getElementById('airDid').options.length===2);
     assert.deepEqual(errors,[]);
-    console.log('Search, collapse, manual selection, dual playback, offsets, admin passed');
+    console.log('Layout, speaker-only volume, search, collapse, manual selection, dual playback, offsets, admin passed');
   } finally { await browser.close(); }
 })().catch(e=>{ console.error(e); process.exitCode=1; });

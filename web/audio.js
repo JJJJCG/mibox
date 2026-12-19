@@ -60,7 +60,6 @@ async function syncLocalAudio(p, sampledAt){
     if(track) clearAudio();
     return;
   }
-  localAudio.volume = Math.max(0, Math.min(1, (p.volume??50)/100));
   const id = JSON.stringify([p.did, p.play_id, p.current.rel]);
   if(track?.id===id){
     const changed = track.state!==p.state;

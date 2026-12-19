@@ -112,7 +112,6 @@ class AppState:
             if len(self.local_sessions) >= LOCAL_SESSION_MAX:
                 self._evict_local_session()
             p = LocalPlayer(self.config, self.media, session_id=sid)
-            p.volume = self.config.default_volume
             self.local_sessions[sid] = p
             log.info(f"本机播放会话已建立: {sid or '(默认)'}")
         p.touch()
@@ -242,9 +241,6 @@ class AppState:
                 f"播放器就绪: {sp.get_dlna_name()}"
                 f"（控制与状态: {'HA ' + sp.ha_entity if ha_spk else '小米 API'}）"
             )
-        # 音量同步到默认音量
-        for p in self.players.values():
-            p.volume = self.config.default_volume
 
     def _build_ha_speaker(self, sp: Speaker) -> HASpeaker | None:
         """按音箱配置构造 HA 媒体实体代理；返回 None 表示这台继续走小米 API"""
