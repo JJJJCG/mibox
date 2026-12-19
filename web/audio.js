@@ -1,20 +1,28 @@
 /* 浏览器输出。独播由 ended 切歌，双端只跟随音箱的 play_id 和时间轴。 */
 const localAudio = document.getElementById('localAudio');
 const offsetSlider = document.getElementById('offset');
+const offsetStep = Number(offsetSlider.step);
+const ticksPerSecond = 1 / offsetStep;
 const gate = document.getElementById('audioGate');
 let track = null, offsetKey = '', offsetSeconds = 0, delayTimer = 0;
+
+function normalizeOffset(value){
+  // 旧刻度落在两个新刻度中间时，正负偏移按相同规则向远离零的方向取整。
+  const ticks = Math.sign(value)*Math.round(Math.abs(value)*ticksPerSecond);
+  return Math.max(Number(offsetSlider.min), Math.min(Number(offsetSlider.max), ticks/ticksPerSecond));
+}
 
 function showOffset(){
   offsetSlider.value = offsetSeconds;
   document.getElementById('offsetValue').textContent =
-    (offsetSeconds>0?'+':'') + offsetSeconds.toFixed(2)+' 秒';
+    (offsetSeconds>0?'+':'') + offsetSeconds.toFixed(1)+' 秒';
   document.getElementById('delay').disabled = offsetSeconds<=-10;
   document.getElementById('advance').disabled = offsetSeconds>=10;
 }
 
 function setOffset(value){
   const before = offsetSeconds;
-  offsetSeconds = Math.max(-10, Math.min(10, Math.round(value*4)/4));
+  offsetSeconds = normalizeOffset(value);
   localStorage.setItem(offsetKey, String(offsetSeconds));
   showOffset();
   if(!track) return;
@@ -24,8 +32,8 @@ function setOffset(value){
   alignAudio(true);
 }
 offsetSlider.oninput = ()=>setOffset(Number(offsetSlider.value));
-document.getElementById('advance').onclick = ()=>setOffset(offsetSeconds+0.25);
-document.getElementById('delay').onclick = ()=>setOffset(offsetSeconds-0.25);
+document.getElementById('advance').onclick = ()=>setOffset(offsetSeconds+offsetStep);
+document.getElementById('delay').onclick = ()=>setOffset(offsetSeconds-offsetStep);
 document.getElementById('offsetReset').onclick = ()=>setOffset(0);
 
 function clearAudio(){
@@ -44,7 +52,8 @@ async function syncLocalAudio(p, sampledAt){
   if(enabled && key!==offsetKey){
     offsetKey = key;
     const saved = Number(localStorage.getItem(key)) || 0;
-    offsetSeconds = Math.max(-10, Math.min(10, Math.round(saved*4)/4));
+    offsetSeconds = normalizeOffset(saved);
+    if(offsetSeconds!==saved) localStorage.setItem(key, String(offsetSeconds));
     showOffset();
   }
   if(!enabled || !p.current?.rel || !['paused','playing'].includes(p.state)){
