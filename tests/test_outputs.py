@@ -1,10 +1,13 @@
 """播放、投屏与语音边界。测试不访问小米或第三方账号。"""
 
 import asyncio
+import io
 import shutil
 import socket
 import tempfile
+import time
 import unittest
+import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -12,13 +15,16 @@ from unittest.mock import AsyncMock, Mock, patch
 from fastapi import HTTPException
 
 from airplay.receiver import AirPlayReceiver, ENCODER, LiveStream
+from airplay.routes import live_audio
 from core.config import Config, Speaker
 from core.media import MediaService
 from core.player import Player, QueueItem
+from core.streams import StreamManager
 from library.catalog import MusicLibrary, Song
 from library.routes import api_library
+from playback.files import speaker_audio
 from playback.local import LocalController, LocalPlayer
-from playback.routes import api_mirror, api_player_sync, api_volume
+from playback.routes import api_browser_mp3, api_mirror, api_player_sync, api_start, api_volume
 from voice.dispatcher import CommandDispatcher
 
 
@@ -34,7 +40,8 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(self.p.close)
         self.songs = [Song(name, str(Path(temp.name, name)), name, "", duration=60)
                       for name in ["one.mp3", "two.mp3"]]
-        self.state = SimpleNamespace(player=lambda did: self.p, media=self.media)
+        self.state = SimpleNamespace(player=lambda did: self.p, media=self.media, config=self.cfg,
+                                     players={"test": self.p}, streams=StreamManager())
         self.receiver = AirPlayReceiver(self.cfg, {"test": self.p})
         self.addAsyncCleanup(self.receiver.stop)
 
@@ -118,6 +125,101 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException):
             await api_mirror(self.state, "test", 3)
 
+    async def _pull(self, stream, method="GET", byte_range=None):
+        _, _, token, name = stream.path.split("/")
+        req = SimpleNamespace(method=method, headers={"Range": byte_range})
+        return await speaker_audio(self.state, token, name, req)
+
+    async def test_only_first_real_chunk_starts_clock_and_replays_are_isolated(self):
+        Path(self.songs[0].path).write_bytes(b"x" * 150000)
+        await self.p.play_songs(self.songs)
+        stream = self.p.stream
+        self.assertTrue(self.p.cur_item.url.endswith(stream.path))
+        self.assertEqual((await self._pull(stream, "HEAD")).status_code, 200)
+        self.assertEqual((await self._pull(stream, byte_range="bytes=200000-")).status_code, 416)
+        for rng in ("bytes=0-1", "bytes=0-1023", "bytes=-8192", "bytes=120000-"):
+            response = await self._pull(stream, byte_range=rng)
+            self.assertEqual(response.status_code, 206)
+            self.assertTrue([data async for data in response.body_iterator])
+        self.assertIsNone(stream.first_pull)
+        waiting = asyncio.create_task(api_start(self.state, "test", 1))
+        await asyncio.sleep(0)
+        response = await self._pull(stream, byte_range="bytes=0-")
+        self.assertFalse(waiting.done())
+        self.assertIsNone(stream.first_pull)
+        self.assertTrue([data async for data in response.body_iterator])
+        self.assertEqual((await waiting)["source"], "stream")
+        origin = stream.first_pull
+        retry = await self._pull(stream)
+        self.assertTrue([data async for data in retry.body_iterator])
+        self.assertEqual(stream.first_pull, origin)
+        self.p.set_mode("REPEAT_ONE")
+        await self.p.next(auto=True)
+        self.assertNotEqual(stream.path, self.p.stream.path)
+        self.assertIsNone(self.p.stream.first_pull)
+        with self.assertRaises(HTTPException) as err:
+            await self._pull(stream)
+        self.assertEqual(err.exception.status_code, 404)
+
+    async def test_pull_before_ack_and_resume(self):
+        Path(self.songs[0].path).write_bytes(b"x" * 8192)
+
+        async def deliver(url):
+            response = await self._pull(self.p.stream)
+            self.assertTrue([data async for data in response.body_iterator])
+            self.p.stream.first_pull -= 1
+            return True
+
+        self.p.controller.play_url = deliver
+        await self.p.play_songs(self.songs)
+        start = await api_start(self.state, "test", 1)
+        self.assertEqual(start["source"], "stream")
+        self.assertGreaterEqual(start["position"], 1)
+        await self.p.pause()
+        self.p.stream.first_pull -= 10
+        await self.p.resume()
+        self.assertEqual((await api_start(self.state, "test", 1))["source"], "player")
+        self.assertLess(self.p.position(), 5)
+
+    async def test_start_timeout_is_final_and_late_callbacks_cannot_switch_song(self):
+        await self.p.play_songs(self.songs)
+        stream = self.p.stream
+        stream.deadline = time.monotonic() + 0.01
+        self.assertEqual((await api_start(self.state, "test", 1))["source"], "player")
+        stream.mark_started()
+        self.assertIsNone(stream.first_pull)
+        await self.p.next()
+        stream = self.p.stream
+        waiting = asyncio.create_task(api_start(self.state, "test", 2))
+        await asyncio.sleep(0)
+        await self.p.prev()
+        stream.mark_started()
+        with self.assertRaises(HTTPException) as err:
+            await waiting
+        self.assertEqual(err.exception.status_code, 409)
+        self.assertIsNone(self.p.stream.first_pull)
+
+    async def test_browser_compatibility_is_bound_to_current_play(self):
+        await self.p.play_songs(self.songs)
+        speaker_url = self.p.cur_item.url
+        self.media.browser_mp3_url = AsyncMock(return_value="/browser/cache/test.mp3")
+        with self.assertRaises(HTTPException):
+            await api_browser_mp3(self.state, "test", 0)
+        self.media.browser_mp3_url.assert_not_awaited()
+        result = await api_browser_mp3(self.state, "test", 1)
+        self.assertEqual(result["url"], "/browser/cache/test.mp3")
+        self.assertEqual(self.p.cur_item.url, speaker_url)
+        self.assertEqual(self.p.play_id, 1)
+
+        async def switched(song):
+            await self.p.next()
+            return "/browser/cache/old.mp3"
+
+        self.media.browser_mp3_url.side_effect = switched
+        with self.assertRaises(HTTPException) as err:
+            await api_browser_mp3(self.state, "test", 1)
+        self.assertEqual(err.exception.status_code, 409)
+
     async def test_local_ended_event_is_idempotent(self):
         local = LocalPlayer(self.cfg, self.media)
         self.addAsyncCleanup(local.close)
@@ -156,8 +258,62 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(receiver.status()["running"])
         self.assertTrue(receiver.error)
 
+    def test_airplay_format_selection(self):
+        self.assertEqual(self.receiver.audio_format, "wav")
+        self.p.speaker.hardware = "L05B"
+        self.assertEqual(AirPlayReceiver(self.cfg, self.state.players).audio_format, "mp3")
+        self.cfg.airplay_format = "wav"
+        self.assertEqual(AirPlayReceiver(self.cfg, self.state.players).audio_format, "wav")
+
+    async def test_airplay_reconnect_after_idle_report_and_input_gap(self):
+        receiver = self.receiver
+        self.state.airplay = receiver
+        pcm = b"\x00\x01\x00\x02" * 22050
+        reader = asyncio.StreamReader()
+        receiver._task = asyncio.create_task(receiver._run(reader))
+        reader.feed_data(pcm[:4095])
+        await asyncio.sleep(0)
+        self.assertIsNone(self.p.cur_item)
+        reader.feed_data(pcm[4095:])
+        async with asyncio.timeout(2):
+            while not self.p.cur_item:
+                await asyncio.sleep(0.01)
+        filename = self.p.cur_item.url.rsplit("/", 1)[1]
+        self.assertTrue(filename.endswith(".wav"))
+        head = await live_audio(self.state, filename, SimpleNamespace(method="HEAD"))
+        self.assertNotIn("content-length", head.headers)
+        self.assertEqual(head.headers["content-type"], "audio/wav")
+        self.p.controller.get_status = AsyncMock(return_value={"status": 0})
+        self.p._deliver_at = time.time() - 20
+        self.p._poll_interval = lambda: 0.05
+        self.p.start_monitor()
+        for attempt in (1, 2):
+            if attempt == 2:
+                await asyncio.sleep(3.1)  # 旧的三秒超时和普通播放器 idle 都会导致 404
+                reader.feed_data(pcm)
+            response = await live_audio(self.state, filename, SimpleNamespace(method="GET"))
+            self.assertEqual(response.status_code, 200)
+            chunks = response.body_iterator
+            header = await anext(chunks)
+            data = await anext(chunks)
+            with wave.open(io.BytesIO(header + data), "rb") as audio:
+                self.assertEqual((audio.getframerate(), audio.getnchannels(), audio.getsampwidth()),
+                                 (44100, 2, 2))
+                self.assertEqual(audio.readframes(64), pcm[:256])
+            await anext(chunks)
+            await chunks.aclose()
+            self.assertEqual(receiver.status()["clients"], 0)
+            self.assertEqual(receiver.stream.requests, attempt)
+            self.assertGreater(receiver.status()["sent_bytes"], 0)
+        self.assertEqual(self.p.play_id, 1)
+        await self.p.stop()
+        with self.assertRaises(HTTPException) as err:
+            await live_audio(self.state, filename, SimpleNamespace(method="GET"))
+        self.assertEqual(err.exception.status_code, 404)
+
     @unittest.skipUnless(shutil.which("ffmpeg"), "requires FFmpeg")
     async def test_pcm_is_encoded_and_live_url_is_delivered(self):
+        self.receiver.audio_format = "mp3"
         proc = await asyncio.create_subprocess_exec(
             *ENCODER, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         )
@@ -171,6 +327,7 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
             while not self.p.cur_item:
                 await asyncio.sleep(0.01)
         self.assertTrue(self.p.cur_item.live)
+        self.assertTrue(self.p.cur_item.url.endswith(".mp3"))
         self.assertEqual(await anext(self.receiver.stream.read()), mp3[:4096])
         await self.receiver.stop()
         self.assertIsNone(self.p.cur_item)

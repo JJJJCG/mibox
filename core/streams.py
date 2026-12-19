@@ -20,31 +20,44 @@ import logging
 import mimetypes
 import os
 import re
+import secrets
 import time
 from contextlib import aclosing
+from urllib.parse import unquote, urlsplit
 
 log = logging.getLogger("mibox")
 
 CHUNK_SIZE = 64 * 1024
 
 
-def parse_range(header: str, size: int) -> tuple[int, int | None]:
-    """解析单段 Range: bytes=a-b / bytes=a-，无法解析则从头播"""
-    if not header or size <= 0:
-        return 0, None
-    try:
-        units, _, rng = header.partition("=")
-        if units.strip() != "bytes":
-            return 0, None
-        start_s, _, end_s = rng.strip().split("-", 1)
-        start = int(start_s) if start_s else 0
-        end = int(end_s) if end_s else size - 1
-        end = min(end, size - 1)
-        if start > end or start < 0:
-            return 0, None
-        return start, end
-    except Exception:
-        return 0, None
+class SpeakerStream:
+    """每次投递独占一个地址。音箱可能在投递接口返回之前就开始取流。"""
+
+    def __init__(self, url: str):
+        self.source = unquote(urlsplit(url).path)
+        ext = os.path.splitext(self.source)[1].lower()
+        self.path = f"/speaker/{secrets.token_urlsafe(16)}/audio{ext}"
+        self.first_pull = None
+        self.deadline = float("inf")
+        self.ready = asyncio.Event()
+
+    def delivered(self):
+        self.deadline = time.monotonic() + 3.0
+
+    def mark_started(self):
+        now = time.monotonic()
+        if self.first_pull is None and now <= self.deadline:
+            self.first_pull = now
+            self.ready.set()
+
+    async def wait_for_start(self):
+        remaining = self.deadline - time.monotonic()
+        if self.first_pull is None and remaining > 0:
+            try:
+                async with asyncio.timeout(remaining):
+                    await self.ready.wait()
+            except TimeoutError:
+                pass  # 超时后沿用投递时间，晚到的取流也不再改变时基。
 
 
 class StreamManager:
@@ -60,9 +73,9 @@ class StreamManager:
     # ---------------- 路径归一 ----------------
     @staticmethod
     def path_of(url_or_path: str) -> str:
-        """把完整 URL 或路径统一成 /music/xxx、/cache/xxx 形式"""
+        """把完整 URL 或路径统一成音频请求路径。"""
         s = url_or_path or ""
-        for marker in ("/music/", "/cache/"):
+        for marker in ("/music/", "/cache/", "/speaker/"):
             i = s.find(marker)
             if i >= 0:
                 return s[i:]
@@ -74,7 +87,9 @@ class StreamManager:
         key = self.path_of(url_or_path)
         if not key:
             return
-        self._blocked[key] = time.time() + self.block_ttl
+        now = time.time()
+        self._blocked = {k: exp for k, exp in self._blocked.items() if exp > now}
+        self._blocked[key] = now + self.block_ttl
         log.info(f"断流: {key}")
 
     def release(self, url_or_path: str):
@@ -120,7 +135,7 @@ class StreamManager:
 
     # ---------------- 分块输出 ----------------
     async def iter_file(self, full: str, path: str, start: int = 0,
-                        end: int | None = None):
+                        end: int | None = None, *, on_first_chunk=None):
         """边读边发，每一块之前检查是否已被掐断或被顶掉"""
         async def read():
             try:
@@ -140,6 +155,9 @@ class StreamManager:
 
         async with aclosing(self.iter_chunks(path, read())) as chunks:
             async for data in chunks:
+                if on_first_chunk is not None:
+                    on_first_chunk()
+                    on_first_chunk = None
                 yield data
 
     async def iter_chunks(self, path, chunks):
@@ -178,11 +196,13 @@ def audio_byte_range(header, size):
 
 
 def guess_content_type(path: str) -> str:
+    if path.lower().endswith(".flac"):
+        return "audio/flac"
     ctype, _ = mimetypes.guess_type(path)
     if ctype:
         return ctype
     ext = os.path.splitext(path)[1].lower()
     return {
-        ".flac": "audio/flac", ".wav": "audio/wav", ".m4a": "audio/mp4",
+        ".wav": "audio/wav", ".m4a": "audio/mp4",
         ".ogg": "audio/ogg", ".aac": "audio/aac", ".ape": "audio/ape",
     }.get(ext, "audio/mpeg")

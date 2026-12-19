@@ -130,6 +130,7 @@ class Config:
     airplay_name: str = "MiBox"
     airplay_port: int = 5000
     airplay_did: str = ""
+    airplay_format: str = "auto"
     enable_ha: bool = False
 
     # Home Assistant
@@ -180,6 +181,9 @@ class Config:
         self.airplay_name = _env("AIRPLAY_NAME", self.airplay_name)
         self.airplay_port = _env_int("AIRPLAY_PORT", self.airplay_port)
         self.airplay_did = _env("AIRPLAY_DID", self.airplay_did)
+        self.airplay_format = _env("AIRPLAY_FORMAT", self.airplay_format).lower()
+        if self.airplay_format not in ("auto", "wav", "mp3"):
+            self.airplay_format = "auto"
         self.enable_ha = _env_bool("ENABLE_HA", self.enable_ha)
         if not self.ha_url:
             self.ha_url = _env("HA_URL", "")

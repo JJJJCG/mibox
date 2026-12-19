@@ -12,7 +12,9 @@ import logging
 import os
 import subprocess
 import uuid
+from pathlib import Path
 from urllib.parse import quote
+from weakref import WeakValueDictionary
 
 from .config import Config, Speaker
 from .const import BROWSER_PLAY_FORMATS, DIRECT_PLAY_FORMATS
@@ -52,6 +54,7 @@ def _first_text(tags, keys) -> str:
 class MediaService:
     def __init__(self, config: Config):
         self.config = config
+        self._encode_locks = WeakValueDictionary()
         os.makedirs(config.cache_dir, exist_ok=True)
 
     # ---------------- URL ----------------
@@ -62,25 +65,26 @@ class MediaService:
     # ---------------- 浏览器（本机播放） ----------------
     @staticmethod
     def browser_playable(abs_path: str) -> bool:
-        """浏览器能否直接解码这个文件"""
+        """优先尝试浏览器直解，实际能力以播放结果为准。"""
         ext = os.path.splitext(abs_path)[1].lstrip(".").lower()
         return ext in BROWSER_PLAY_FORMATS
 
-    async def ensure_browser_playable(self, abs_path: str) -> str:
-        """本地播放用的可播路径：能直解就返回空串，否则转码后返回缓存文件路径
-
-        返回空串表示"直接用原文件"，调用方据此拼 /music/ 地址。
-        """
-        if self.browser_playable(abs_path):
-            return ""
-        return await self._transcode(abs_path) or ""
+    async def browser_mp3_url(self, song) -> str | None:
+        """仅为音乐库内的文件准备兼容版本，不替换音箱播放地址。"""
+        source = Path(song.path).resolve()
+        if not source.is_relative_to(Path(self.config.music_path).resolve()) or not source.is_file():
+            return None
+        cache = await self._transcode(song.path)
+        if cache:
+            return "/browser/cache/" + quote(os.path.basename(cache))
+        return None
 
     async def browser_url(self, song) -> str:
         """浏览器直连同源地址，避免音箱断流影响本机与其他标签页。"""
         if not self.browser_playable(song.path):
-            cache = await self.ensure_browser_playable(song.path)
-            if cache:
-                return "/browser/cache/" + quote(os.path.basename(cache))
+            url = await self.browser_mp3_url(song)
+            if url:
+                return url
         return "/browser/music/" + quote(song.rel)
 
     # ---------------- 元数据 ----------------
@@ -148,7 +152,7 @@ class MediaService:
     async def ensure_playable(self, speaker: Speaker, abs_path: str) -> str:
         """返回可直接投递给音箱的 URL，必要时先转码。
 
-        转码产物按 "路径 + 型号" 哈希缓存，同名文件不重复转。
+        转码产物按路径、修改时间和大小缓存，音箱与浏览器可共享。
         """
         if not self.needs_conversion(speaker, abs_path):
             rel = os.path.relpath(abs_path, self.config.music_path)
@@ -168,13 +172,20 @@ class MediaService:
 
     async def _transcode(self, abs_path: str) -> str | None:
         out = self._cache_path(abs_path)
+        # 同一首歌的并发请求只启动一次 FFmpeg，最后一个等待者退出时释放锁。
+        lock = self._encode_locks.setdefault(out, asyncio.Lock())
+        async with lock:
+            return await self._encode_mp3(abs_path, out)
+
+    async def _encode_mp3(self, abs_path: str, out: str) -> str | None:
         if os.path.exists(out) and os.path.getsize(out) > 0:
             return out
 
         tmp = out + "." + uuid.uuid4().hex + ".part"
         cmd = [
             "ffmpeg", "-y", "-loglevel", "error", "-i", abs_path,
-            "-vn", "-codec:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", tmp,
+            "-map", "0:a:0", "-vn", "-ar", "44100", "-ac", "2",
+            "-codec:a", "libmp3lame", "-b:a", "192k", "-f", "mp3", tmp,
         ]
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -183,7 +194,7 @@ class MediaService:
                 stderr=subprocess.PIPE,
             )
             _, stderr = await proc.communicate()
-            if proc.returncode != 0:
+            if proc.returncode != 0 or not os.path.isfile(tmp) or not os.path.getsize(tmp):
                 log.error(f"转码失败 {abs_path}: {stderr.decode(errors='ignore')[:300]}")
                 return None
             os.replace(tmp, out)

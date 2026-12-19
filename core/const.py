@@ -74,7 +74,7 @@ MUSIC_EXTENSIONS = {
 # 无需转码、音箱可直接播放的格式
 DIRECT_PLAY_FORMATS = {"mp3", "mpeg", "wav", "x-wav", "m4a", "aac"}
 
-# 浏览器 <audio> 能直接解码的格式；这里的补集（ape/wma…）本地播放时先转 mp3
+# 优先尝试浏览器直解，失败后可转 MP3。其他格式（ape/wma…）先转 MP3。
 BROWSER_PLAY_FORMATS = {
     "mp3", "mpeg", "m4a", "aac", "wav", "x-wav", "ogg", "oga", "opus", "flac",
 }

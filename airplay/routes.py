@@ -8,12 +8,15 @@ from api.deps import Runtime
 router = APIRouter()
 
 
-@router.api_route("/airplay/{token}.mp3", methods=["GET", "HEAD"])
-async def live_audio(state: Runtime, token: str, request: Request):
+@router.api_route("/airplay/{filename}", methods=["GET", "HEAD"])
+async def live_audio(state: Runtime, filename: str, request: Request):
     stream = state.airplay.stream if state.airplay else None
-    if not stream or stream.closed or token != stream.token:
+    if not stream or stream.closed or filename != f"{stream.token}.{stream.format}":
         raise HTTPException(status_code=404, detail="AirPlay 会话已结束")
-    headers = {"Cache-Control": "no-store", "Accept-Ranges": "none", "Content-Type": "audio/mpeg"}
+    mime = "audio/wav" if stream.format == "wav" else "audio/mpeg"
+    headers = {"Cache-Control": "no-store", "Accept-Ranges": "none", "Content-Type": mime}
     if request.method == "HEAD":
-        return Response(headers=headers)
+        response = Response(headers=headers)
+        del response.headers["content-length"]  # 直播长度未知，不能向探测请求声明空文件
+        return response
     return StreamingResponse(stream.read(), headers=headers)

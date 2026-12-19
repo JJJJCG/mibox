@@ -31,7 +31,7 @@ function setOffset(value){
   if(!track.dual){
     track.pending += offsetSeconds-before;
   }
-  alignAudio(true);
+  alignAudio();
 }
 offsetSlider.oninput = ()=>setOffset(Number(offsetSlider.value));
 document.getElementById('advance').onclick = ()=>setOffset(offsetSeconds+offsetStep);
@@ -39,6 +39,7 @@ document.getElementById('delay').onclick = ()=>setOffset(offsetSeconds-offsetSte
 document.getElementById('offsetReset').onclick = ()=>setOffset(0);
 
 function clearAudio(){
+  track?.requests.abort();
   track = null;
   clearTimeout(delayTimer);
   gate.style.display = 'none';
@@ -64,37 +65,95 @@ async function syncLocalAudio(p, sampledAt){
   }
   const id = JSON.stringify([p.did, p.play_id, p.current.rel]);
   if(track?.id===id){
-    const changed = track.state!==p.state;
+    // 状态刷新只负责切歌和暂停/继续，同一首播放中不检查或纠正时间差。
+    if(track.state===p.state) return;
+    track.waitingForStart = false;
     track.state = p.state;
     track.position = p.position;
     track.sampledAt = sampledAt;
-    alignAudio(changed);
+    alignAudio();
     return;
   }
 
   clearAudio();
   const next = track = {
     id, dual:S.dual, state:p.state, position:p.position, sampledAt,
+    base:`/api/player/${p.did}`, playId:p.play_id, requests:new AbortController(),
+    waitingForStart:S.dual && p.state==='playing', triedMp3:false,
     pending:S.dual ? 0 : offsetSeconds, ready:false, blocked:false, finished:false
   };
+  if(next.waitingForStart) waitForSpeaker(next);
   try{
     const src = next.dual
-      ? (await api(`/api/player/${p.did}/mirror?play_id=${p.play_id}`)).url
+      ? (await api(`${next.base}/mirror?play_id=${next.playId}`,
+          {cache:'no-store',signal:next.requests.signal})).url
       : p.current.url;
     if(track!==next) return;
-    localAudio.src = src;
-    localAudio.load();
+    if(src.startsWith('/browser/music/') && /\.flac$/i.test(src) && !localAudio.canPlayType('audio/flac')){
+      return useMp3(next);
+    }
+    loadSource(next,src);
   }catch(e){
     if(track===next){
-      clearAudio();
-      toast('无法同步本机音频，稍后重试',true);
+      next.finished = true;
+      toast('本机无法取得音频地址，请重新点播',true);
     }
   }
 }
 
-function alignAudio(force=false){
+async function waitForSpeaker(t){
+  const sent = performance.now();
+  const controller = new AbortController();
+  t.requests.signal.addEventListener('abort',()=>controller.abort(),{once:true});
+  const timer = setTimeout(()=>controller.abort(),4500);
+  try{
+    const start = await api(`${t.base}/start?play_id=${t.playId}`,
+      {cache:'no-store',signal:controller.signal});
+    if(track!==t || !t.waitingForStart) return;
+    const received = performance.now();
+    const rtt = Math.max(0,received-sent-start.waited*1000);
+    t.position = start.position;
+    t.sampledAt = received-rtt/2;
+  }catch(e){
+    // 网络超时保留第一次状态快照，不再反复请求或挪动播放进度。
+    if(track===t && t.waitingForStart) console.warn('起播时间获取失败，沿用播放器时间',e);
+  }finally{
+    clearTimeout(timer);
+    if(track===t && t.waitingForStart){
+      t.waitingForStart = false;
+      alignAudio();
+    }
+  }
+}
+
+function loadSource(t,src){
+  t.ready = false;
+  t.direct = src.startsWith('/browser/music/');
+  localAudio.src = src;
+  localAudio.load();
+}
+
+async function useMp3(t){
+  t.triedMp3 = true;
+  clearTimeout(delayTimer);
+  if(!t.dual && t.ready) t.pending += localAudio.currentTime;
+  t.ready = false;
+  gate.style.display = 'none';
+  toast('本机正在准备 MP3 兼容音频…');
+  try{
+    const result = await api(`${t.base}/browser-mp3?play_id=${t.playId}`,
+      {method:'POST',signal:t.requests.signal});
+    if(track===t) loadSource(t,result.url);
+  }catch(e){
+    if(track!==t) return;
+    t.finished = true;
+    toast('本机转码失败，请检查音频文件和 FFmpeg'+(t.dual?'，音箱继续播放':''),true);
+  }
+}
+
+function alignAudio(){
   const a = localAudio, t = track;
-  if(!t?.ready || t.finished) return;
+  if(!t?.ready || t.finished || t.waitingForStart) return;
   const playing = t.state==='playing';
   if(!playing || t.blocked){
     a.pause();
@@ -107,7 +166,7 @@ function alignAudio(force=false){
     t.pending = Math.min(0, t.pending+(now-t.waitingSince)/1000);
     t.waitingSince = 0;
   }
-  // 双端只使用音箱投递的时间基准，不累加轮询误差。独播只应用一次增量。
+  // 预加载、解码或转码耗时计入起播位置。独播只应用一次增量。
   const target = t.dual
     ? t.position + (playing ? (now-t.sampledAt)/1000 : 0) + offsetSeconds
     : a.currentTime + t.pending;
@@ -118,16 +177,16 @@ function alignAudio(force=false){
       t.pending = target;
       t.waitingSince = playing && !t.blocked ? now : 0;
     }
-    if(playing && !t.blocked) delayTimer = setTimeout(()=>alignAudio(true), -target*1000+1);
+    if(playing && !t.blocked) delayTimer = setTimeout(alignAudio, -target*1000+1);
     return;
   }
-  if(force || t.pending || (t.dual && Math.abs(a.currentTime-target)>0.4 && !a.seeking)){
+  if(t.dual || t.pending){
     if(Number.isFinite(a.duration)) a.currentTime = Math.min(a.duration, target);
     t.pending = 0;
   }
   if(playing && !t.blocked && a.paused && !a.ended){
     a.play().catch(e=>{
-      if(track!==t || e.name==='AbortError' || t.finished) return;
+      if(track!==t || e.name!=='NotAllowedError' || !t.ready || t.finished) return;
       t.blocked = true;
       gate.style.display = 'block';
     });
@@ -138,7 +197,7 @@ function unlockAudio(){
   if(!track) return;
   track.blocked = false;
   gate.style.display = 'none';
-  alignAudio(true);
+  alignAudio();
 }
 
 function updateLocalProgress(){
@@ -154,9 +213,9 @@ function updateLocalProgress(){
 }
 
 localAudio.addEventListener('loadedmetadata', ()=>{
-  if(!track || !localAudio.hasAttribute('src')) return;
+  if(!track || !localAudio.hasAttribute('src') || !localAudio.readyState || track.ready) return;
   track.ready = true;
-  alignAudio(true);
+  alignAudio();
 });
 localAudio.addEventListener('timeupdate', updateLocalProgress);
 localAudio.addEventListener('ended', async ()=>{
@@ -169,7 +228,11 @@ localAudio.addEventListener('ended', async ()=>{
   }catch(e){ toast(e.message,true); }
 });
 localAudio.addEventListener('error', ()=>{
-  if(!track || !localAudio.hasAttribute('src')) return;
-  track.finished = true;
-  toast(track.dual ? '本机解码失败，音箱继续播放' : '本机无法播放此文件，请检查格式或转码配置',true);
+  const t = track, code = localAudio.error?.code;
+  if(!t || t.finished || !localAudio.hasAttribute('src') || !code || code===1) return;
+  if(t.direct && !t.triedMp3 && (code===3 || code===4)) return useMp3(t);
+  t.finished = true;
+  gate.style.display = 'none';
+  const reason = code===2 ? '本机音频加载失败，请检查网络' : '本机无法解码此音频，请检查文件';
+  toast(reason+(t.dual?'，音箱继续播放':''),true);
 });

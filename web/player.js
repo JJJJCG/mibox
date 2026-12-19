@@ -86,7 +86,7 @@ function renderPlayer(p, sampledAt){
     ? '本机音量请用系统音量键调节。'
     : S.dual ? (p.current && !p.current.rel
       ? '双端播放仅适用于音乐库曲目，当前投放只在音箱播放。'
-      : '本机跟随音箱播放。本机音量请用系统音量键调节。') : '';
+      : '每首歌开始时自动对齐一次。本机音量请用系统音量键调节。') : '';
   document.getElementById('selMode').value = p.mode;
   document.getElementById('queueCount').textContent = p.total ? p.total+' 首' : '';
   const q = document.getElementById('queue');
@@ -123,9 +123,14 @@ async function miniToggle(){
 
 async function ctl(a){
   if(!S.curDid) return;
-  if(a==='pause' || a==='stop') localAudio.pause();
+  const interrupted = (a==='pause' || a==='stop') && !localAudio.paused;
+  const active = track;
+  if(interrupted) localAudio.pause();
   try{ await post(`/api/player/${S.curDid}/control`,{action:a}); }
-  catch(e){ toast(e.message, true); }
+  catch(e){
+    if(interrupted && track===active) alignAudio();
+    toast(e.message, true);
+  }
   await refresh();
 }
 // 音量属于音箱，拖动时只预览数值，松手后向选中的音箱发送一次。

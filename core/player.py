@@ -29,6 +29,7 @@ from .const import (
 )
 from .media import MediaService
 from .speaker import SpeakerController
+from .streams import SpeakerStream
 
 log = logging.getLogger("mibox")
 
@@ -96,6 +97,7 @@ class Player:
         # 起播序号：每次真正开始播放都 +1。界面据此判断"要重新开始播"，
         # 否则单曲循环时 URL 不变，播放端（<audio>）不会重播同一首。
         self.play_id = 0
+        self.stream: SpeakerStream | None = None
         self.end_cast: Callable[[], Awaitable[bool]] | None = None
 
     # ---------------- 内部 ----------------
@@ -132,6 +134,9 @@ class Player:
         if item is None:
             return False
         self.state = "loading"
+        if self.stream:
+            self.controller.release(self.stream.path)
+            self.stream = None
         self._seq += 1
         seq = self._seq
         await self._resolve(item)
@@ -148,6 +153,11 @@ class Player:
             if seq != self._seq or item is not self.cur_item:
                 return False
 
+        # 仅曲库投递使用独立取流地址。循环同一首、两台音箱播同一首也各自计时。
+        if item.song is not None and not self.is_local:
+            self.stream = SpeakerStream(item.url)
+            item.url = self.config.base_url() + self.stream.path
+
         # 重新投递前解除中断标记，否则音箱会被自己上一次的"断流"挡住
         self.controller.release(item.url)
         ok = await self.controller.play_url(item.url)
@@ -161,6 +171,8 @@ class Player:
         self.state = "playing"
         self.started_at = time.time()
         self._deliver_at = self.started_at
+        if self.stream:
+            self.stream.delivered()
         self._user_paused = False
         self._paused_pos = 0.0
         if not item.live:
@@ -172,6 +184,7 @@ class Player:
         self._cancel_timer()
         self._seq += 1
         seq = self._seq
+        stream = self.stream if wait is None else None
         if wait is None:
             wait = self.cur_item.duration if self.cur_item else 0
             if not self.cur_item or not self.cur_item.single_use:
@@ -179,7 +192,11 @@ class Player:
 
         async def _runner():
             try:
-                await asyncio.sleep(max(1, wait))
+                # 只在新歌起播时等一次。切歌与浏览器共用起点，避免取流慢时截短曲尾。
+                if stream:
+                    await stream.wait_for_start()
+                remaining = wait - self.position() if stream else wait
+                await asyncio.sleep(max(1, remaining))
                 if seq == self._seq:
                     await self.next(auto=True)
             except asyncio.CancelledError:
@@ -471,9 +488,17 @@ class Player:
                 self._restore_order()
         self.mode = mode
 
+    @property
+    def starting_stream(self) -> SpeakerStream | None:
+        """原流原地续播时，首次取流时间已失效。"""
+        return self.stream if self.state == "playing" and self._deliver_at else None
+
     def position(self) -> float:
-        """相对最近一次成功投递的秒数，保留小数供浏览器同步。"""
+        """新歌从首次取流计时，超时或续播时沿用播放器时钟。"""
         if self.state == "playing" and self.started_at:
+            stream = self.starting_stream
+            if stream and stream.first_pull is not None:
+                return max(0.0, time.monotonic() - stream.first_pull)
             return max(0.0, time.time() - self.started_at)
         return self._paused_pos if self.state == "paused" else 0.0
 
@@ -528,7 +553,9 @@ class Player:
         try:
             while True:
                 await asyncio.sleep(self._poll_interval())
-                if self.state not in ("playing", "paused") or self.cur_item is None:
+                # 直播没有普通歌曲的播放状态。部分固件边取流边报告 idle，
+                # 会话释放交给输入源、网页停止和其他播放源接管。
+                if self.state not in ("playing", "paused") or self.cur_item is None or self.cur_item.live:
                     continue
                 # 刚投递完音箱可能还没真正开播，宽限期内不判停
                 if time.time() - self._deliver_at < 10:
@@ -542,11 +569,6 @@ class Player:
                 except Exception:
                     continue
                 status = st.get("status", MI_STATUS_STOPPED)
-
-                if item.live:
-                    if status in (MI_STATUS_STOPPED, MI_STATUS_PAUSED) and self.controller.status_trusted:
-                        self._detach_live()
-                    continue
 
                 if status == MI_STATUS_STOPPED and self.state == "playing":
                     if not self.controller.status_trusted:
@@ -586,6 +608,7 @@ class Player:
                     )
                     self.state = "playing"
                     self.started_at = time.time() - pos
+                    self._deliver_at = 0.0
                     self._schedule_next(wait=remaining)
         except asyncio.CancelledError:
             pass

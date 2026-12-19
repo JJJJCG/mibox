@@ -1,16 +1,16 @@
-"""Classic AirPlay 接收。Shairport Sync 处理协议，FFmpeg 把 PCM 编成 MP3 直播流。"""
+"""Classic AirPlay 接收。Shairport Sync 输出 PCM，供音箱以 WAV 或 MP3 读取。"""
 
 from __future__ import annotations
 
 import asyncio
 import logging
 import os
-import secrets
-from collections import deque
 from contextlib import suppress
 
 from core.config import Config
+from core.const import NON_LOSSLESS_HARDWARE
 from core.player import Player, QueueItem
+from .stream import LiveStream
 
 log = logging.getLogger("mibox")
 
@@ -21,41 +21,7 @@ ENCODER = (
     "-c:a", "libmp3lame", "-b:a", "192k", "-reservoir", "0", "-write_xing", "0",
     "-id3v2_version", "0", "-flush_packets", "1", "-f", "mp3", "pipe:1",
 )
-GAP_SECONDS = 3.0
-
-
-class LiveStream:
-    """短环形缓冲。允许音箱先探测再重连，慢读者跳到剩余缓冲，不阻塞接收。"""
-
-    def __init__(self):
-        self.token = secrets.token_urlsafe(18)
-        self.chunks = deque(maxlen=64)
-        self.sequence = 0
-        self.changed = asyncio.Event()
-        self.closed = False
-
-    def write(self, data: bytes):
-        if not self.closed:
-            self.chunks.append(data)
-            self.sequence += 1
-            self.changed.set()
-
-    def close(self):
-        self.closed = True
-        self.chunks.clear()
-        self.changed.set()
-
-    async def read(self):
-        cursor = self.sequence - len(self.chunks)
-        while not self.closed:
-            if cursor == self.sequence:
-                self.changed.clear()
-                await self.changed.wait()
-                continue
-            oldest = self.sequence - len(self.chunks)
-            cursor = max(cursor, oldest)
-            yield self.chunks[cursor - oldest]
-            cursor += 1
+GAP_SECONDS = 12.0
 
 
 class AirPlayReceiver:
@@ -64,6 +30,11 @@ class AirPlayReceiver:
         self.player = (players.get(config.airplay_did) if config.airplay_did
                        else next(iter(players.values()), None))
         self.name = config.airplay_name.strip() or "MiBox"
+        self.audio_format = config.airplay_format
+        if self.audio_format == "auto":
+            speaker = self.player.speaker if self.player else None
+            needs_mp3 = speaker and (speaker.force_convert or speaker.hardware in NON_LOSSLESS_HARDWARE)
+            self.audio_format = "mp3" if needs_mp3 else "wav"
         self.stream: LiveStream | None = None
         self._task: asyncio.Task | None = None
         self._delivery: asyncio.Task | None = None
@@ -71,11 +42,16 @@ class AirPlayReceiver:
         self.error = ""
 
     def status(self):
+        stream = self.stream
         return {
             "running": self._task is not None and not self._task.done(),
             "name": self.name,
             "speaker": self.player.speaker.name if self.player else "",
-            "streaming": bool(self.stream and not self.stream.closed),
+            "streaming": bool(stream and not stream.closed),
+            "format": self.audio_format,
+            "received_bytes": stream.received if stream else 0,
+            "sent_bytes": stream.sent if stream else 0,
+            "clients": stream.clients if stream else 0,
             "error": self.error,
         }
 
@@ -85,23 +61,28 @@ class AirPlayReceiver:
             log.warning(self.error)
             return
         try:
-            # 直接让两个子进程走管道，Python 只需要处理压缩后的字节流。
-            read_fd, write_fd = os.pipe()
-            try:
+            cmd = ("shairport-sync", "-c", "/dev/null", "-a", self.name,
+                   "-p", str(self.config.airplay_port), "-o", "stdout")
+            if self.audio_format == "wav":
                 source = await asyncio.create_subprocess_exec(
-                    "shairport-sync", "-c", "/dev/null", "-a", self.name,
-                    "-p", str(self.config.airplay_port), "-o", "stdout",
-                    stdout=write_fd,
-                )
+                    *cmd, stdout=asyncio.subprocess.PIPE)
                 self._children.append(source)
-                encoder = await asyncio.create_subprocess_exec(
-                    *ENCODER, stdin=read_fd, stdout=asyncio.subprocess.PIPE,
-                )
-                self._children.append(encoder)
-            finally:
-                os.close(read_fd)
-                os.close(write_fd)
-            self._task = asyncio.create_task(self._run(encoder.stdout))
+                reader = source.stdout
+            else:
+                read_fd, write_fd = os.pipe()
+                try:
+                    source = await asyncio.create_subprocess_exec(*cmd, stdout=write_fd)
+                    self._children.append(source)
+                    encoder = await asyncio.create_subprocess_exec(
+                        *ENCODER, stdin=read_fd, stdout=asyncio.subprocess.PIPE)
+                    self._children.append(encoder)
+                    reader = encoder.stdout
+                finally:
+                    os.close(read_fd)
+                    os.close(write_fd)
+            log.info("AirPlay 接收器就绪 · %s → %s · %s",
+                     self.name, self.player.speaker.name, self.audio_format)
+            self._task = asyncio.create_task(self._run(reader))
         except (OSError, ValueError) as exc:
             self.error = f"AirPlay 启动失败：{exc}"
             log.warning(self.error)
@@ -114,22 +95,23 @@ class AirPlayReceiver:
                 await player.end_cast()
             if stream.closed:
                 return
-            url = f"{self.config.base_url()}/airplay/{stream.token}.mp3"
+            url = f"{self.config.base_url()}/airplay/{stream.token}.{stream.format}"
             item = QueueItem(name=f"AirPlay · {self.name}", url=url, source="airplay",
                              live=True, on_finished=stream.close)
             if not await player.play_items([item]) and player.cur_item is item:
                 self.error = "AirPlay 音箱投递失败"
+                stream.close(self.error)
                 await player.stop()
         except Exception:
             log.exception("AirPlay 投递失败")
             self.error = "AirPlay 音箱投递失败"
-            stream.close()
+            stream.close(self.error)
 
-    async def _finish(self):
+    async def _finish(self, reason="接收器停止"):
         stream, self.stream = self.stream, None
         if stream is None:
             return
-        stream.close()
+        stream.close(reason)
         if self._delivery:
             self._delivery.cancel()
             with suppress(asyncio.CancelledError):
@@ -141,15 +123,19 @@ class AirPlayReceiver:
             await self.player.stop()
 
     async def _run(self, reader: asyncio.StreamReader):
+        carry = b""
         try:
             while True:
                 try:
                     if self.stream:
-                        data = await asyncio.wait_for(reader.read(4096), GAP_SECONDS)
+                        timeout = 3.0 if self.stream.closed else GAP_SECONDS
+                        async with asyncio.timeout(timeout):
+                            data = await reader.read(4096)
                     else:
                         data = await reader.read(4096)
                 except asyncio.TimeoutError:
-                    await self._finish()
+                    carry = b""
+                    await self._finish(f"音频输入中断 {timeout:g} 秒")
                     continue
                 if not data:
                     self.error = "AirPlay 进程退出，请检查端口、mDNS 和日志"
@@ -157,12 +143,19 @@ class AirPlayReceiver:
                     break
                 if self.stream is None:
                     self.error = ""
-                    self.stream = LiveStream()
-                    self._delivery = asyncio.create_task(self._deliver(self.stream))
+                    self.stream = LiveStream(self.audio_format)
+                if self.audio_format == "wav":
+                    # 4 字节是一个立体声采样帧，重连或跳过旧数据后必须保持对齐。
+                    data = carry + data
+                    end = len(data) - len(data) % 4
+                    data, carry = data[:end], data[end:]
                 # 网页停止或手动点歌后，持续到来的旧音频不应重新抢占音箱。
                 self.stream.write(data)
+                if (not self._delivery and not self.stream.closed
+                        and self.stream.buffered >= self.stream.byte_rate // 4):
+                    self._delivery = asyncio.create_task(self._deliver(self.stream))
         finally:
-            await self._finish()
+            await self._finish(self.error or "接收器停止")
             await self._terminate()
 
     async def _terminate(self):

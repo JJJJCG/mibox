@@ -8,10 +8,13 @@ const {chromium} = require('playwright-core');
     const page = await browser.newPage({viewport:{width:1280,height:844}});
     page.setDefaultTimeout(8000);
     const errors = [], playRequests = [], syncRequests = [], volumeRequests = [];
+    const startRequests = [], transcodes = [];
     page.on('pageerror', e=>{ errors.push(e.message); console.error(e); });
     page.on('request', r=>{
       if(r.url().endsWith('/play')) playRequests.push(r.url());
       if(r.url().endsWith('/sync')) syncRequests.push(r.url());
+      if(r.url().includes('/start?play_id=')) startRequests.push(r.url());
+      if(r.url().includes('/browser-mp3?play_id=')) transcodes.push(r.url());
       if(r.url().endsWith('/volume')) volumeRequests.push([new URL(r.url()).pathname, r.postDataJSON().volume]);
     });
     await page.goto('http://127.0.0.1:18080/');
@@ -62,8 +65,20 @@ const {chromium} = require('playwright-core');
     assert.match(await page.textContent('#songList'),/晴天/);
     assert.equal(playRequests.length,0);
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    // 只破坏浏览器收到的直连响应。服务器保留真实的 96 kHz FLAC 供 FFmpeg 转换。
+    let badFlac = false;
+    await page.route('**/browser/music/**/*.flac', async route=>{
+      badFlac = true;
+      await route.fulfill({status:200,contentType:'audio/flac',body:'invalid audio'});
+    });
     await page.click('#songList button:first-child');
     await page.waitForFunction(()=>document.querySelector('audio').currentTime>0.1);
+    assert(badFlac);
+    assert.equal(transcodes.length,1);
+    assert.match(await page.locator('audio').getAttribute('src'),/^\/browser\/cache\/.*\.mp3$/);
+    assert.equal(startRequests.length,0);
+    assert.equal(syncRequests.length,0);
+    await page.unroute('**/browser/music/**/*.flac');
     assert.match(playRequests[0],/local:.*\/play$/);
     await page.click('#clearSearch');
     await page.waitForFunction(()=>document.querySelectorAll('#songList tr').length===2);
@@ -95,9 +110,21 @@ const {chromium} = require('playwright-core');
     await page.click('#delay');
     assert.equal(await page.textContent('#offsetValue'),'-0.05 秒');
     await page.click('[data-lib="artists"]');
+    const started = page.waitForResponse(r=>r.url().includes('/test/start?play_id=1'));
     await page.click('#artistList button:first-child');
+    const first = await (await started).json();
+    assert.equal(first.source,'stream');
+    assert(first.position<0.5);
     await page.waitForFunction(()=>document.querySelector('audio').currentTime>0.5 &&
       document.querySelector('#nowMeta').textContent.includes('1/2'));
+    // 人为制造进度差，正常刷新不应反复拉回音频，也不应再次校时。
+    await page.evaluate(async ()=>{
+      document.querySelector('audio').currentTime=5;
+      await refresh();
+      await refresh();
+    });
+    assert(await page.evaluate(()=>document.querySelector('audio').currentTime>=4.9));
+    assert.equal(startRequests.length,1);
     assert.equal(playRequests.length,2);
     assert.match(playRequests[1],/\/test\/play$/);
     const volumeSet = page.waitForResponse(r=>r.url().endsWith('/test/volume'));
@@ -117,8 +144,14 @@ const {chromium} = require('playwright-core');
     await page.evaluate(()=>{ document.querySelector('audio').currentTime=29.99; });
     await page.waitForFunction(()=>document.querySelector('audio').ended);
     assert.equal(syncRequests.length,0);
+    const secondStart = page.waitForResponse(r=>r.url().includes('/test/start?play_id=2'));
     await page.getByRole('button',{name:'下一首',exact:true}).first().click();
+    assert.equal((await (await secondStart).json()).source,'stream');
     await page.waitForFunction(()=>document.querySelector('#nowMeta').textContent.includes('2/2'));
+    await page.waitForFunction(()=>document.querySelector('audio').currentTime>0.1 &&
+      !document.querySelector('audio').paused);
+    assert.equal(startRequests.length,2);
+    assert.equal(transcodes.length,1);
     assert.equal(await page.inputValue('#vol'),'21');
     assert.equal(await page.evaluate(()=>document.querySelector('audio').volume),0.625);
     await page.click('#delay');
@@ -131,7 +164,8 @@ const {chromium} = require('playwright-core');
     await page.fill('#pw','123456');
     await page.press('#pw','Enter');
     await page.waitForFunction(()=>document.getElementById('airDid').options.length===2);
+    assert.equal(await page.inputValue('#airFormat'),'auto');
     assert.deepEqual(errors,[]);
-    console.log('Layout, speaker-only volume, search, collapse, manual selection, dual playback, offsets, admin passed');
+    console.log('Layout, speaker-only volume, search, collapse, FLAC fallback, dual start, no periodic seeks, offsets, admin passed');
   } finally { await browser.close(); }
 })().catch(e=>{ console.error(e); process.exitCode=1; });

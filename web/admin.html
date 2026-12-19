@@ -125,6 +125,11 @@
         <div><label for="airName">接收器名称</label><input type="text" id="airName" maxlength="40" placeholder="MiBox"></div>
         <div><label for="airDid">目标音箱</label><select id="airDid"></select></div>
         <div><label for="airPort">TCP 端口</label><input type="number" id="airPort" min="1024" max="65535"></div>
+        <div><label for="airFormat">音箱接收格式</label><select id="airFormat">
+          <option value="auto">自动选择</option>
+          <option value="wav">WAV · 原始音频</option>
+          <option value="mp3">MP3 · 兼容模式</option>
+        </select></div>
       </div>
       <div class="hint">支持经典 AirPlay 音频。仅在可信局域网开启，同网设备可直接投送。保存并重启后，在苹果设备上选择上面的接收器名称。</div>
       <div id="airStatus" class="hint" role="status"></div>
@@ -268,8 +273,10 @@ async function refresh(){
     setBadge('badgeLogin', st.logged_in?'已登录':'未登录', st.logged_in?'ok':'err');
     document.getElementById('badgeHost').textContent = st.hostname+':'+st.web_port;
     const air = st.airplay || {};
+    const traffic = air.streaming ? ` · 接收 ${Math.round(air.received_bytes/1024)} KiB · 已发送 ${Math.round(air.sent_bytes/1024)} KiB · ${air.clients} 个连接` : '';
     document.getElementById('airStatus').textContent = air.error ||
-      (air.running ? (air.streaming?'正在接收':'等待投送')+' · '+air.name+' → '+air.speaker : '接收器未运行');
+      (air.running ? (air.streaming?'正在接收':'等待投送')+' · '+air.name+' → '+air.speaker+
+        ' · '+air.format.toUpperCase()+traffic : '接收器未运行');
     if(st.error){ setBadge('badgeReady', st.error.slice(0,30), 'warn'); }
   }catch(e){ console.warn(e); }
 }
@@ -335,6 +342,7 @@ async function loadConfig(){
   document.getElementById('cfgAirplay').checked = c.enable_airplay;
   document.getElementById('airName').value = c.airplay_name;
   document.getElementById('airPort').value = c.airplay_port;
+  document.getElementById('airFormat').value = c.airplay_format || 'auto';
   const outputs = document.getElementById('airDid');
   outputs.replaceChildren(new Option('第一台已启用音箱',''));
   for(const p of c.outputs) outputs.add(new Option(p.name||p.did,p.did));
@@ -386,6 +394,7 @@ async function saveConfig(){
     enable_airplay:document.getElementById('cfgAirplay').checked,
     airplay_name:document.getElementById('airName').value.trim() || 'MiBox',
     airplay_port:+document.getElementById('airPort').value,
+    airplay_format:document.getElementById('airFormat').value,
     airplay_did:document.getElementById('airDid').value,
     enable_voice:document.getElementById('cfgVoice').checked,
     enable_ha:document.getElementById('cfgHa').checked,

@@ -130,15 +130,49 @@ async def api_player_status(state: Runtime, did: str):
     return state.player(did).status()
 
 
-@router.get("/api/player/{did}/mirror")
-async def api_mirror(state: Runtime, did: str, play_id: int):
-    """双端使用同一台音箱的队列。本机只读，且只在选中双端时准备转码。"""
-    player = state.player(did)
+def _current_song(player, play_id, *, allow_local=False):
     item = player.cur_item
-    if (player.is_local or not item or not item.song or player.play_id != play_id
+    if ((player.is_local and not allow_local) or not item or not item.song or player.play_id != play_id
             or player.state not in ("playing", "paused")):
         raise HTTPException(status_code=409, detail="没有可同步的音乐库曲目")
+    return item
+
+
+@router.get("/api/player/{did}/mirror")
+async def api_mirror(state: Runtime, did: str, play_id: int):
+    """只给双端浏览器准备音频，可与等待音箱取流并行。"""
+    player = state.player(did)
+    item = _current_song(player, play_id)
     url = await state.media.browser_url(item.song)
-    if player.cur_item is not item or player.play_id != play_id:
+    if _current_song(player, play_id) is not item:
         raise HTTPException(status_code=409, detail="已切歌，请刷新")
+    return {"url": url, "play_id": play_id}
+
+
+@router.get("/api/player/{did}/start")
+async def api_start(state: Runtime, did: str, play_id: int):
+    """一首歌只等待一次首块数据。单独返回等待时长，避免浏览器把等待算作网络延时。"""
+    player = state.player(did)
+    item = _current_song(player, play_id)
+    stream = player.starting_stream
+    sent = time.monotonic()
+    if stream:
+        await stream.wait_for_start()
+    if _current_song(player, play_id) is not item:
+        raise HTTPException(status_code=409, detail="已切歌，请刷新")
+    pulled = stream and stream is player.starting_stream and stream.first_pull is not None
+    return {"play_id": play_id, "position": player.position(), "waited": time.monotonic() - sent,
+            "source": "stream" if pulled else "player"}
+
+
+@router.post("/api/player/{did}/browser-mp3")
+async def api_browser_mp3(state: Runtime, did: str, play_id: int):
+    """只为当前曲目转码，浏览器不能指定文件路径，也不改动播放队列。"""
+    player = state.player(did)
+    item = _current_song(player, play_id, allow_local=True)
+    url = await state.media.browser_mp3_url(item.song)
+    if _current_song(player, play_id, allow_local=True) is not item:
+        raise HTTPException(status_code=409, detail="已切歌，请刷新")
+    if not url:
+        raise HTTPException(status_code=422, detail="无法将当前歌曲转为 MP3")
     return {"url": url, "play_id": play_id}
