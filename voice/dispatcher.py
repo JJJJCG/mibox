@@ -18,7 +18,7 @@ class CommandDispatcher:
         if query.rstrip("。！! ") in (
             "暂停", "停止", "暂停播放", "停止播放", "暂停投屏", "停止投屏", "结束投屏",
         ):
-            if player.end_dlna and await player.end_dlna():
+            if player.end_cast and await player.end_cast():
                 return
         if self.ai_bridge is not None:
             await self.ai_bridge.handle(query)

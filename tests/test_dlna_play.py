@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
-from core.buffer import BufferManager
+from dlna.buffer import BufferManager
 from core.player import Player
 from core.speaker import SpeakerController
 from core.streams import StreamManager

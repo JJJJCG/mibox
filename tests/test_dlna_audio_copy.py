@@ -6,13 +6,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from core.media import MediaService
+from dlna.media import DLNAMedia
 
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
 class AudioCopyTests(unittest.IsolatedAsyncioTestCase):
     async def test_aac_packets_survive_play_and_seek(self):
         with tempfile.TemporaryDirectory() as cache:
-            media = MediaService(SimpleNamespace(cache_dir=cache))
+            media = DLNAMedia(MediaService(SimpleNamespace(cache_dir=cache)))
             video = Path(cache, "video.mp4")
             subprocess.run([
                 "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=2",

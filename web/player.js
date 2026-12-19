@@ -11,7 +11,7 @@ document.querySelectorAll('#mainTabs button').forEach(b=>{
     b.classList.add('active');
     document.getElementById('tab-'+b.dataset.tab).classList.add('active');
     const t = b.dataset.tab;
-    if(t === 'library'){ loadLibrary().catch(()=>{}); }
+    if(t === 'library') loadLibrary().catch(e=>toast(e.message,true));
   };
 });
 
@@ -85,7 +85,7 @@ function renderPlayer(p, sampledAt){
   const done = !p.current && p.total > 0;
   document.getElementById('nowTitle').textContent = p.current
     ? p.current.name : (done ? '列表已播放完毕' : '—');
-  const src = S.dual ? '本机 + '+p.name : p.is_local ? '本机浏览器'
+  const src = S.dual && p.current?.rel ? '本机 + '+p.name : p.is_local ? '本机浏览器'
     : (p.status_source === 'home_assistant'
         ? `HA ${(p.ha_entity||'').replace('media_player.','')}`
         : '小米 API');
@@ -102,11 +102,15 @@ function renderPlayer(p, sampledAt){
   document.getElementById('volVal').textContent = p.volume;
   document.getElementById('selMode').value = p.mode;
   const q = document.getElementById('queue');
-  q.innerHTML = p.queue.length
+  const signature = JSON.stringify(p.queue);
+  if(signature!==q.dataset.signature){
+    q.dataset.signature = signature;
+    q.innerHTML = p.queue.length
     ? '<table>' + p.queue.map((s,i)=>
         `<tr class="clickable" onclick="jump(${i})"><td>${i+1}</td><td>${esc(s.name)}</td><td>${fmt(s.duration)}</td></tr>`
       ).join('') + '</table>'
     : '<div class="empty">暂无</div>';
+  }
   syncLocalAudio(p, sampledAt);
   renderMini(p);
   updateLocalProgress();
@@ -143,7 +147,13 @@ async function setMode(m){
   await post(`/api/player/${S.curDid}/mode`,{mode:m});
   refresh();
 }
-async function jump(i){ await post(`/api/player/${S.curDid}/play`,{index:i}); refresh(); }
+async function jump(i){
+  if(S.cur?.queue[i]?.source==='airplay') return;
+  try{
+    await post(`/api/player/${S.curDid}/play`,{index:i});
+    await refresh();
+  }catch(e){ toast(e.message,true); }
+}
 
 
 let refreshId = 0, lastApplied = 0;

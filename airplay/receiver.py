@@ -110,8 +110,8 @@ class AirPlayReceiver:
     async def _deliver(self, stream: LiveStream):
         player = self.player
         try:
-            if player.end_dlna:
-                await player.end_dlna()
+            if player.end_cast:
+                await player.end_cast()
             if stream.closed:
                 return
             url = f"{self.config.base_url()}/airplay/{stream.token}.mp3"

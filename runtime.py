@@ -13,7 +13,6 @@ from fastapi import HTTPException
 
 from airplay.receiver import AirPlayReceiver
 from core.auth import AuthManager
-from core.buffer import BufferManager
 from core.config import Config, Speaker
 from core.const import LOG_NAME
 from library.catalog import MusicLibrary
@@ -66,7 +65,6 @@ class AppState:
         self.auth = AuthManager(self.config)
         self.media = MediaService(self.config)
         self.library = MusicLibrary(self.config, self.media)
-        self.buffers = BufferManager()
         self.streams = StreamManager()           # 可中断的音频流管理
         self.players: dict[str, Player] = {}     # did -> Player（只含真实音箱）
         # 本机播放按会话隔离：session_id -> LocalPlayer，各设备互不干扰
@@ -91,7 +89,8 @@ class AppState:
             while True:
                 await asyncio.sleep(3600)
                 try:
-                    self.media.cleanup_cache()
+                    if self.dlna:
+                        self.dlna.media.cleanup_cache()
                 except Exception as e:
                     log.debug(f"缓存清理失败: {e}")
                 try:
@@ -178,11 +177,16 @@ class AppState:
             self._build_players()
 
             if cfg.enable_dlna:
-                self.dlna = DLNAServer(cfg, self.players, self.media, self.buffers)
+                self.dlna = DLNAServer(cfg, self.players, self.media)
                 # 只有真实音箱能当 DLNA 渲染器，本机播放不参与
                 for player in self.speaker_players().values():
                     self.dlna.register(player.speaker.did, player)
-                await self.dlna.start()
+                try:
+                    await self.dlna.start()
+                except OSError as exc:
+                    log.warning("DLNA 启动失败，其他模块继续运行: %s", exc)
+                    await self.dlna.stop()
+                    self.dlna = None
 
             if cfg.enable_airplay:
                 self.airplay = AirPlayReceiver(cfg, self.players)
@@ -278,7 +282,6 @@ class AppState:
         self.auth = AuthManager(self.config)
         self.media = MediaService(self.config)
         self.library = MusicLibrary(self.config, self.media)
-        self.buffers = BufferManager()
         self.streams = StreamManager()
         self.local_sessions = {}
         return await self.bootstrap()

@@ -14,7 +14,8 @@ const {chromium} = require('playwright-core');
       if(r.url().endsWith('/sync')) syncRequests.push(r.url());
     });
     await page.goto('http://127.0.0.1:18080/');
-    await page.waitForFunction(()=>document.querySelector('#selDevice').options.length===3);
+    await page.waitForFunction(()=>document.querySelector('#selDevice').options.length===3 &&
+      document.querySelector('#badgeLib').textContent==='音乐 2');
     await page.click('[data-tab="library"]');
     for(const kind of ['folder','artist','playlist']){
       await page.click(`[data-lib="${kind}s"]`);
@@ -56,7 +57,8 @@ const {chromium} = require('playwright-core');
     await page.click('[data-tab="library"]');
     await page.click('[data-lib="artists"]');
     await page.click('#artistList button:first-child');
-    await page.waitForFunction(()=>document.querySelector('audio').currentTime>0.5);
+    await page.waitForFunction(()=>document.querySelector('audio').currentTime>0.5 &&
+      document.querySelector('#nowMeta').textContent.includes('1/2'));
     assert.equal(playRequests.length,2);
     assert.match(playRequests[1],/\/test\/play$/);
     await page.click('[data-tab="play"]');

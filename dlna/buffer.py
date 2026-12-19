@@ -12,7 +12,7 @@ import time
 
 import aiohttp
 
-from .const import BUFFER_MAX_COUNT, BUFFER_MAX_SIZE
+from core.const import BUFFER_MAX_COUNT, BUFFER_MAX_SIZE
 
 log = logging.getLogger("mibox")
 

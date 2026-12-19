@@ -243,7 +243,7 @@ api/         依赖注入、设备、扫码、配置与状态
 core/        登录、音箱控制、队列、媒体和流管理
 library/     曲库扫描、搜索、歌单及其 API
 playback/    本机播放器、播放控制、双端跟随、文件服务
-dlna/        SSDP、SOAP、渲染器、渐进音频路由
+dlna/        SSDP、SOAP、渲染器、下载缓冲、音轨提取与渐进音频路由
 airplay/     经典 AirPlay 接收、直播缓冲与 HTTP 路由
 voice/       对话轮询、AI 分发、结束 DLNA 投放
 ha/          HA 客户端、媒体实体、AI 桥接及其 API

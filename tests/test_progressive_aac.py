@@ -10,8 +10,9 @@ from unittest.mock import AsyncMock
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from core.buffer import BufferManager
+from dlna.buffer import BufferManager
 from core.media import MediaService
+from dlna.media import DLNAMedia
 from core.streams import audio_byte_range
 from dlna.renderer import DLNARenderer
 from dlna.server import DLNAServer
@@ -55,7 +56,7 @@ class ProgressiveTests(unittest.IsolatedAsyncioTestCase):
         self.server = DLNAServer.__new__(DLNAServer)
         self.server.config = config
         self.server.buffers = BufferManager()
-        self.server.media = MediaService(config)
+        self.server.media = DLNAMedia(MediaService(config))
         player = SimpleNamespace(volume=10, state="playing", play_items=AsyncMock())
         self.r = DLNARenderer("id", "speaker", player)
         self.r.on_set_uri = self.server._on_set_uri

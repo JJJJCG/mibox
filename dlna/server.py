@@ -16,10 +16,11 @@ from urllib.parse import unquote, urlsplit
 
 from aiohttp import ClientError, web
 
-from core.buffer import BufferManager
+from dlna.buffer import BufferManager
 from core.config import Config
 from core.media import MediaService
-from core.mp4_aac import RemoteAAC
+from dlna.media import DLNAMedia
+from dlna.mp4_aac import RemoteAAC
 from core.player import Player, QueueItem
 from core.const import (
     AVTRANSPORT_URN,
@@ -102,12 +103,12 @@ class DLNAServer:
         config: Config,
         players: dict[str, Player],
         media: MediaService,
-        buffers: BufferManager,
+        buffers: BufferManager | None = None,
     ):
         self.config = config
         self.players = players
-        self.media = media
-        self.buffers = buffers
+        self.media = DLNAMedia(media)
+        self.buffers = buffers or BufferManager()
 
         self.renderers: dict[str, DLNARenderer] = {}
         self.ssdp = SSDPServer(config.hostname, config.dlna_port)
@@ -134,7 +135,7 @@ class DLNAServer:
                 await r.stop()
                 return owns_playback
 
-        player.end_dlna = end_dlna
+        player.end_cast = end_dlna
         self.renderers[udn] = r
         self.ssdp.register(udn, r.name)
         log.info(f"DLNA 渲染器就绪: {r.name} (uuid:{udn})")
@@ -166,7 +167,7 @@ class DLNAServer:
         if self._runner:
             await self._runner.cleanup()
         for r in self.renderers.values():
-            r.player.end_dlna = None
+            r.player.end_cast = None
             await r.cancel_pending_play()
             self._release_buffer(r)
         log.info("DLNA 服务已停止")
@@ -450,13 +451,14 @@ class DLNAServer:
             url=url,
             duration=duration or 0,
             source="dlna",
+            single_use=True,
             on_finished=finished,
         )
         await r.player.play_items([item])
         return r.player.state == "playing"
 
     async def _on_stop(self, r: DLNARenderer, device_already_stopped: bool):
-        url = r.player.discard_dlna()
+        url = r.player.discard_source("dlna")
         self._release_buffer(r)
         if url:
             if device_already_stopped:

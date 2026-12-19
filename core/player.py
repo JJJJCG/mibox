@@ -39,9 +39,11 @@ class QueueItem:
     url: str = ""        # 最终投递给音箱的 URL
     duration: int = 0
     source: str = "local"   # local | dlna | airplay
-    live: bool = False
     song: object = None     # 关联的 Song（本地歌曲）
     on_finished: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+
+    live: bool = False       # 实时源没有时长，由来源控制结束
+    single_use: bool = False  # 文件投放结束后交还给控制点，不跟随曲库循环
 
     def to_dict(self):
         d = {"name": self.name, "duration": self.duration, "source": self.source}
@@ -75,7 +77,7 @@ class Player:
         self._order: list[QueueItem] = []   # 队列的原始顺序，切回"顺序播放"时还原
         self.index = -1
         self.mode = PLAY_MODE_NORMAL
-        self.state = "idle"          # idle | playing | paused
+        self.state = "idle"          # idle | loading | playing | paused
         self.cur_item: Optional[QueueItem] = None
         self.started_at = 0.0
         self.volume = config.default_volume
@@ -92,7 +94,7 @@ class Player:
         # 起播序号：每次真正开始播放都 +1。界面据此判断"要重新开始播"，
         # 否则单曲循环时 URL 不变，播放端（<audio>）不会重播同一首。
         self.play_id = 0
-        self.end_dlna: Callable[[], Awaitable[bool]] | None = None
+        self.end_cast: Callable[[], Awaitable[bool]] | None = None
 
     # ---------------- 内部 ----------------
     def _cancel_timer(self):
@@ -163,7 +165,7 @@ class Player:
         seq = self._seq
         if wait is None:
             wait = self.cur_item.duration if self.cur_item else 0
-            if not self.cur_item or self.cur_item.source != "dlna":
+            if not self.cur_item or not self.cur_item.single_use:
                 wait += self.config.delay_sec
 
         async def _runner():
@@ -212,8 +214,8 @@ class Player:
             self.mode = PLAY_MODE_SHUFFLE if shuffle else PLAY_MODE_NORMAL
         items = [QueueItem(name=s.name, song=s) for s in songs]
         # 先记下列表原始顺序（供切回顺序播放时还原），再按模式决定是否整表打乱
-        if self.end_dlna:
-            await self.end_dlna()
+        if self.end_cast:
+            await self.end_cast()
         if self.cur_item and self.cur_item.live:
             self._detach_live()
         self._order = list(items)
@@ -248,7 +250,7 @@ class Player:
         self._cancel_timer()
         self._seq += 1
 
-        if self.cur_item and self.cur_item.source == "dlna" and auto:
+        if self.cur_item and self.cur_item.single_use and auto:
             # 部分音箱会重拉刚播完的 URL，必须在清掉当前项前停止并断流。
             await self._finish()
             return
@@ -316,10 +318,10 @@ class Player:
         await self._play_current()
 
     # ---------------- 对外：控制 ----------------
-    def discard_dlna(self) -> str:
+    def discard_source(self, source: str) -> str:
         """移除投放曲目，返回需要断流的 URL；其它来源保留原队列顺序。"""
         url = ""
-        if self.cur_item and self.cur_item.source == "dlna":
+        if self.cur_item and self.cur_item.source == source:
             url = self.cur_item.url
             self._cancel_timer()
             self._seq += 1
@@ -327,15 +329,15 @@ class Player:
             self.state = "idle"
             self.started_at = self._paused_pos = 0.0
             self._user_paused = False
-        self.index -= sum(item.source == "dlna" for item in self.queue[:self.index + 1])
-        self.queue = [item for item in self.queue if item.source != "dlna"]
-        self._order = [item for item in self._order if item.source != "dlna"]
+        self.index -= sum(item.source == source for item in self.queue[:self.index + 1])
+        self.queue = [item for item in self.queue if item.source != source]
+        self._order = [item for item in self._order if item.source != source]
         return url
 
     async def pause(self):
         if self.cur_item and self.cur_item.live:
             return await self.stop()
-        if self.end_dlna and await self.end_dlna():
+        if self.end_cast and await self.end_cast():
             return
         if self.state != "playing":
             return
@@ -393,7 +395,7 @@ class Player:
             self._detach_live()
             await self.controller.stop(url)
             return
-        if self.end_dlna and await self.end_dlna():
+        if self.end_cast and await self.end_cast():
             return
         self._cancel_timer()
         self._seq += 1
