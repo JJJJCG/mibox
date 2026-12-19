@@ -6,6 +6,7 @@ import os
 import subprocess
 import time
 import uuid
+from urllib.parse import unquote, urlsplit
 
 from core.media import MediaService
 
@@ -42,9 +43,13 @@ class DLNAMedia:
                     return (int(value) + 999999) // 1000000
         return self.media.get_duration(path)
 
-    def save_buffer(self, token: str, data: bytes) -> str:
+    def save_buffer(self, token: str, data: bytes, *, uri="", content_type="") -> str:
         """把已下载完的音频写入缓存并返回本地路径"""
-        path = os.path.join(self.media.config.cache_dir, f"buf_{token}.mp3")
+        mime = content_type.partition(";")[0].strip().lower()
+        flac = (data.startswith(b"fLaC") or mime in ("audio/flac", "audio/x-flac")
+                or unquote(urlsplit(uri).path).lower().endswith(".flac"))
+        ext = "flac" if flac else "mp3"
+        path = os.path.join(self.media.config.cache_dir, f"buf_{token}.{ext}")
         with open(path, "wb") as f:
             f.write(data)
         return path

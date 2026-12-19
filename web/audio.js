@@ -78,6 +78,7 @@ async function syncLocalAudio(p, sampledAt){
   clearAudio();
   const next = track = {
     id, dual:S.dual, state:p.state, position:p.position, sampledAt,
+    flac:/\.flac$/i.test(p.current.rel),
     base:`/api/player/${p.did}`, playId:p.play_id, requests:new AbortController(),
     waitingForStart:S.dual && p.state==='playing', triedMp3:false,
     pending:S.dual ? 0 : offsetSeconds, ready:false, blocked:false, finished:false
@@ -89,9 +90,6 @@ async function syncLocalAudio(p, sampledAt){
           {cache:'no-store',signal:next.requests.signal})).url
       : p.current.url;
     if(track!==next) return;
-    if(src.startsWith('/browser/music/') && /\.flac$/i.test(src) && !localAudio.canPlayType('audio/flac')){
-      return useMp3(next);
-    }
     loadSource(next,src);
   }catch(e){
     if(track===next){
@@ -227,12 +225,20 @@ localAudio.addEventListener('ended', async ()=>{
     await refresh();
   }catch(e){ toast(e.message,true); }
 });
-localAudio.addEventListener('error', ()=>{
+localAudio.addEventListener('error', async ()=>{
   const t = track, code = localAudio.error?.code;
   if(!t || t.finished || !localAudio.hasAttribute('src') || !code || code===1) return;
-  if(t.direct && !t.triedMp3 && (code===3 || code===4)) return useMp3(t);
+  if(!t.flac && t.direct && !t.triedMp3 && (code===3 || code===4)) return useMp3(t);
   t.finished = true;
+  t.ready = false;
+  clearTimeout(delayTimer);
   gate.style.display = 'none';
-  const reason = code===2 ? '本机音频加载失败，请检查网络' : '本机无法解码此音频，请检查文件';
-  toast(reason+(t.dual?'，音箱继续播放':''),true);
+  const reason = code===2 ? '本机音频加载失败，请检查网络'
+    : t.flac ? '本机无法解码此 FLAC，已停止本机播放' : '本机无法解码此音频，请检查文件';
+  toast(reason+(t.dual?'，音箱播放不受影响':''),true);
+  if(t.dual) return;
+  try{
+    await post(`${t.base}/sync`,{event:'error',play_id:t.playId});
+    if(track===t) await refresh();
+  }catch(e){ console.warn('本机播放失败状态上报失败',e); }
 });

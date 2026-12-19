@@ -71,10 +71,10 @@ MUSIC_EXTENSIONS = {
     ".mp3", ".flac", ".wav", ".ape", ".ogg", ".m4a", ".aac", ".wma", ".opus",
 }
 
-# 无需转码、音箱可直接播放的格式
-DIRECT_PLAY_FORMATS = {"mp3", "mpeg", "wav", "x-wav", "m4a", "aac"}
+# 直接投递原文件。FLAC 即使在不支持无损的音箱上也不做有损转换。
+DIRECT_PLAY_FORMATS = {"mp3", "mpeg", "wav", "x-wav", "m4a", "aac", "flac"}
 
-# 优先尝试浏览器直解，失败后可转 MP3。其他格式（ape/wma…）先转 MP3。
+# 优先尝试浏览器直解。除 FLAC 外可回退 MP3。其他格式（ape/wma…）先转 MP3。
 BROWSER_PLAY_FORMATS = {
     "mp3", "mpeg", "m4a", "aac", "wav", "x-wav", "ogg", "oga", "opus", "flac",
 }

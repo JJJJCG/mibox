@@ -420,13 +420,13 @@ class DLNAServer:
             log.error(f"[{r.name}] 缓冲失败，放弃播放")
             return False
 
-        path = self.media.save_buffer(token, bytes(buf.data))
+        path = self.media.save_buffer(token, bytes(buf.data), uri=r.uri, content_type=buf.content_type)
         extract = _requires_audio_extraction(r.uri, r.uri_metadata, buf.content_type)
         if extract:
             path = await self.media.copy_buffer_audio(path)
             if not path:
                 return False
-        elif r.player.speaker.needs_conversion():
+        elif not path.endswith(".flac") and r.player.speaker.needs_conversion():
             path = await self.media.convert_buffer(path) or path
         duration = await self.media.dlna_duration(path)
         if token != r.uri_token:
@@ -506,8 +506,8 @@ class DLNAServer:
             return await self._play_remote_aac(r, offset)
         if token != r.uri_token or not buf.ok():
             return False
-        src = self.media.save_buffer(token, bytes(buf.data))
-        if _requires_audio_extraction(r.uri, r.uri_metadata, buf.content_type):
+        src = self.media.save_buffer(token, bytes(buf.data), uri=r.uri, content_type=buf.content_type)
+        if src.endswith(".flac") or _requires_audio_extraction(r.uri, r.uri_metadata, buf.content_type):
             out = await self.media.copy_buffer_audio(src, offset)
         else:
             out = await self._ffmpeg_seek(src, offset)

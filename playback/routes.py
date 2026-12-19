@@ -106,6 +106,12 @@ async def api_player_sync(state: Runtime, did: str, request: Request):
         raise HTTPException(status_code=400, detail="只有本机播放需要回报事件")
 
     event = (body.get("event") or "").strip()
+    if event == "error":
+        # 只停止本次本机播放。保留曲目和队列，允许重试，不触发自动切歌。
+        if body.get("play_id") == player.play_id and player.state in ("playing", "paused"):
+            player.state = "idle"
+            player.started_at = player._paused_pos = 0.0
+        return {"ok": True, "advanced": False}
     if event == "ended":
         if body.get("play_id", player.play_id) != player.play_id:
             return {"ok": True, "advanced": False}

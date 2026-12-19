@@ -199,6 +199,34 @@ class OutputTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.exception.status_code, 409)
         self.assertIsNone(self.p.stream.first_pull)
 
+    async def test_flac_ignores_forced_conversion_and_existing_mp3_cache(self):
+        source = Path(self.cfg.music_path, "original.FLAC")
+        source.write_bytes(b"fLaC")
+        song = Song(source.name, str(source), source.name, "", duration=60)
+        Path(self.media._cache_path(song.path)).write_bytes(b"old MP3")
+        self.media._transcode = AsyncMock()
+        self.p.speaker.hardware = "L05B"
+        self.p.speaker.force_convert = True
+        await self.p.play_songs([song])
+        self.assertEqual(self.p.stream.source, "/music/original.FLAC")
+        self.assertEqual((await api_mirror(self.state, "test", 1))["url"], "/browser/music/original.FLAC")
+        with self.assertRaises(HTTPException) as err:
+            await api_browser_mp3(self.state, "test", 1)
+        self.assertEqual(err.exception.status_code, 422)
+        self.media._transcode.assert_not_awaited()
+
+    async def test_local_failure_cannot_stop_a_new_track(self):
+        local = LocalPlayer(self.cfg, self.media)
+        self.addAsyncCleanup(local.close)
+        state = SimpleNamespace(player=lambda did: local)
+        await local.play_songs(self.songs)
+        failed = Mock(json=AsyncMock(return_value={"event": "error", "play_id": 1}))
+        await api_player_sync(state, "local", failed)
+        self.assertEqual((local.index, local.state), (0, "idle"))
+        await local.next()
+        await api_player_sync(state, "local", failed)
+        self.assertEqual((local.index, local.state), (1, "playing"))
+
     async def test_browser_compatibility_is_bound_to_current_play(self):
         await self.p.play_songs(self.songs)
         speaker_url = self.p.cur_item.url

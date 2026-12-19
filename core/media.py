@@ -71,6 +71,9 @@ class MediaService:
 
     async def browser_mp3_url(self, song) -> str | None:
         """仅为音乐库内的文件准备兼容版本，不替换音箱播放地址。"""
+        # 旧页面也可能主动请求转换。FLAC 连已有的 MP3 缓存也不使用。
+        if Path(song.path).suffix.lower() == ".flac":
+            return None
         source = Path(song.path).resolve()
         if not source.is_relative_to(Path(self.config.music_path).resolve()) or not source.is_file():
             return None
